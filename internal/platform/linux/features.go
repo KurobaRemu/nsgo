@@ -128,6 +128,7 @@ func (*window) EnableVideo() {
 		cbVideoEnded = newCallback(videoEndedCallback)
 		cbVideoError = newCallback(videoErrorCallback)
 		cbVideoProgress = newCallback(videoProgressCallback)
+		cbVideoLoadTimeout = newCallback(videoLoadTimeoutCallback)
 		videos.Store(&videoOps{
 			configure: (*window).configureVideo,
 			seek: func(v *view, d time.Duration) {
@@ -138,6 +139,7 @@ func (*window) EnableVideo() {
 			stopProgress: func(w *window, v *view) {
 				if v.video != nil {
 					w.stopProgress(v.video)
+					w.stopLoadTimeout(v.video)
 				}
 			},
 			close: func(w *window, v *view) {

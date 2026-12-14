@@ -3,7 +3,8 @@
 package linux
 
 import (
-	"github.com/ebitengine/purego"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,8 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"github.com/ebitengine/purego"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -399,5 +402,174 @@ func TestVideoPrerollsWhenItsSourceStartsBeforeItsDecoder(t *testing.T) {
 	}
 	if held.Load() == 0 {
 		t.Fatal("uridecodebin3 never announced its URI on its way to PAUSED, so the state change was never held")
+	}
+}
+
+// TestVideoPrerollStallReportsLoadError blocks a GstPlay pipeline's source
+// during preroll so it never reaches PAUSED or emits media info, and asserts
+// that the bounded preroll timeout delivers a load error to the app without
+// ever delivering OnLoad, then verifies a subsequent working source loads.
+func TestVideoPrerollStallReportsLoadError(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	dir := t.TempDir()
+	stalledPath := filepath.Join(dir, "stalled.webm")
+	okPath := filepath.Join(dir, "ok.webm")
+	if err := os.WriteFile(stalledPath, videoRateClip, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(okPath, videoRateClip, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var setSource func(string)
+	loads := make(chan core.VideoInfo, 4)
+	failures := make(chan error, 4)
+	w := startTestWindow(t, func(cx *core.Scope) core.Node {
+		src := core.NewSignal(cx, "")
+		setSource = func(s string) { cx.Post(func() { src.Set(s) }) }
+		return core.Video{
+			SourceFunc: src.Get,
+			Muted:      true,
+			Style:      core.Style{Width: core.Pt(240), Height: core.Pt(180)},
+			OnLoad:     func(info core.VideoInfo) { loads <- info },
+			OnError:    func(err error) { failures <- err },
+		}
+	}, Options{Width: 300, Height: 240})
+
+	var hasGST, hasHTTP bool
+	w.onLoop(t, func() {
+		hasGST = bindVideoGST()
+		if hasGST {
+			hasHTTP = gstFeature("souphttpsrc")
+		}
+	})
+	if !hasGST {
+		t.Skip("GstPlay or scaletempo is not installed")
+	}
+
+	origTimeout := videoPrerollTimeout
+	origHook := videoPipelineHook
+	unblock := make(chan struct{})
+	var unblockOnce sync.Once
+	release := func() { unblockOnce.Do(func() { close(unblock) }) }
+	t.Cleanup(func() {
+		release()
+		w.onLoop(t, func() {
+			videoPrerollTimeout = origTimeout
+			videoPipelineHook = origHook
+		})
+	})
+
+	stalled := make(chan struct{}, 1)
+	var stallActive atomic.Bool
+	stallActive.Store(true)
+	blockSource := purego.NewCallback(func(_, _, _ uintptr) {
+		if !stallActive.Load() {
+			return
+		}
+		select {
+		case stalled <- struct{}{}:
+		default:
+		}
+		<-unblock
+	})
+
+	w.onLoop(t, func() {
+		videoPrerollTimeout = 250 * time.Millisecond
+		videoPipelineHook = func(pipeline uintptr) {
+			if stallActive.Load() {
+				gSignalConnect(pipeline, "source-setup", blockSource, 0)
+			}
+		}
+	})
+
+	setSource(stalledPath)
+
+	select {
+	case <-stalled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("pipeline never reached source-setup")
+	}
+
+	select {
+	case err := <-failures:
+		me, ok := err.(*core.MediaError)
+		if !ok || me.Reason != core.MediaErrorOther || me.Message == "" {
+			t.Fatalf("unexpected preroll timeout error: %T %v", err, err)
+		}
+	case info := <-loads:
+		t.Fatalf("stalled video unexpectedly loaded: %+v", info)
+	case <-time.After(5 * time.Second):
+		t.Fatal("stalled video did not report a load error within the preroll timeout")
+	}
+
+	// Releasing the blocked source must not deliver a late OnLoad from the retired pipeline.
+	release()
+	time.Sleep(200 * time.Millisecond)
+	select {
+	case info := <-loads:
+		t.Fatalf("retired stalled pipeline delivered late OnLoad: %+v", info)
+	default:
+	}
+
+	// Switching to a healthy source recovers and loads normally.
+	stallActive.Store(false)
+	w.onLoop(t, func() {
+		videoPrerollTimeout = origTimeout
+		videoPipelineHook = nil
+	})
+	setSource(okPath)
+	select {
+	case <-loads:
+	case err := <-failures:
+		t.Fatalf("recovery video failed: %v", err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("recovery video did not load")
+	}
+
+	if hasHTTP {
+		t.Run("stalled HTTP source", func(t *testing.T) {
+			httpUnblock := make(chan struct{})
+			var httpOnce sync.Once
+			releaseHTTP := func() { httpOnce.Do(func() { close(httpUnblock) }) }
+			requested := make(chan struct{}, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+				select {
+				case requested <- struct{}{}:
+				default:
+				}
+				select {
+				case <-httpUnblock:
+				case <-r.Context().Done():
+				}
+			}))
+			t.Cleanup(func() {
+				releaseHTTP()
+				srv.Close()
+				w.onLoop(t, func() { videoPrerollTimeout = origTimeout })
+			})
+
+			w.onLoop(t, func() { videoPrerollTimeout = 250 * time.Millisecond })
+			setSource(srv.URL + "/stall.webm")
+
+			select {
+			case <-requested:
+			case <-time.After(10 * time.Second):
+				t.Fatal("souphttpsrc never requested the stalled HTTP URL")
+			}
+			select {
+			case err := <-failures:
+				if me, ok := err.(*core.MediaError); !ok || me.Reason != core.MediaErrorOther {
+					t.Fatalf("unexpected HTTP stall error: %T %v", err, err)
+				}
+			case info := <-loads:
+				t.Fatalf("stalled HTTP video unexpectedly loaded: %+v", info)
+			case <-time.After(5 * time.Second):
+				t.Fatal("stalled HTTP video did not time out before souphttpsrc's own timeout")
+			}
+			releaseHTTP()
+		})
 	}
 }

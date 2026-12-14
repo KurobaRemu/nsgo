@@ -46,6 +46,8 @@ var videoGST struct {
 	fileURI                                                   func(uintptr) uintptr
 	takeBytes                                                 func(uintptr, uintptr) uintptr
 	copyError                                                 func(uintptr) uintptr
+	newError                                                  func(uint32, int32, *byte) uintptr
+	ioErrorQuark                                              func() uint32
 	gtkPrepared                                               func(uintptr, int32, int32, int32, int64)
 	gtkUpdate                                                 func(uintptr, int64)
 	gtkEnded, gtkSeekDone, invalidateContents, invalidateSize func(uintptr)
@@ -146,8 +148,10 @@ func bindVideoGST() bool {
 			purego.RegisterLibFunc(&videoGST.unsetValue, gobjectLib, "g_value_unset")
 			purego.RegisterLibFunc(&videoGST.typeName, gobjectLib, "g_type_name_from_instance")
 			purego.RegisterLibFunc(&videoGST.copyError, glibLib, "g_error_copy")
+			purego.RegisterLibFunc(&videoGST.newError, glibLib, "g_error_new_literal")
 			purego.RegisterLibFunc(&videoGST.takeBytes, glibLib, "g_bytes_new_take")
 			purego.RegisterLibFunc(&videoGST.fileURI, gioLib, "g_file_get_uri")
+			purego.RegisterLibFunc(&videoGST.ioErrorQuark, gioLib, "g_io_error_quark")
 
 			videoGST.classInit = newCallback(videoClassInit)
 			videoGST.paintableInit = newCallback(videoPaintableInit)
@@ -208,6 +212,8 @@ var (
 	gstVideos       = map[uintptr]*gstVideo{}
 	gstVideoSamples sync.Map
 	nextGSTVideo    uintptr
+	// videoPipelineHook, when set by a test, runs on a new GstPlay pipeline before its URI is configured.
+	videoPipelineHook func(pipeline uintptr)
 )
 
 type gstVideo struct {
@@ -221,6 +227,10 @@ type gstVideo struct {
 	rate                               float32
 	appSink                            bool
 	framePending                       atomic.Bool
+	// Monotonic preroll progress markers; each forward step resets the load stall timer.
+	prerollState  int32
+	prerollBuffer int32
+	prerollInfo   bool
 }
 
 func openGSTVideo(w *window, v *view, file uintptr, headers *driver.VideoHeaders) *gstVideo {
@@ -286,6 +296,9 @@ func openGSTVideo(w *window, v *view, file uintptr, headers *driver.VideoHeaders
 		videoHTTPRequests.Store(p.headerKey, videoHTTPRequest{uri: goString(uri), headers: headers})
 		gSignalConnect(pipeline, "source-setup", videoHTTP.setup, p.headerKey)
 	}
+	if videoPipelineHook != nil {
+		videoPipelineHook(pipeline)
+	}
 	videoGST.uri(p.play, (*byte)(cPointer(uri)))
 	gFree(uri)
 	// Also load metadata and the first frame for a video opened paused.
@@ -310,9 +323,11 @@ func (p *gstVideo) close() {
 	delete(gstVideos, p.stream)
 	if p.headerKey != 0 {
 		videoHTTPRequests.Delete(p.headerKey)
+		p.headerKey = 0
 	}
-	if p.appSink {
+	if p.appSink && p.key != 0 {
 		gstVideoSamples.Delete(p.key)
+		p.key = 0
 	}
 	if p.adapter != 0 {
 		for i, signal := range p.adapterSignals {
@@ -555,20 +570,36 @@ func videoTimeChanged(_ uintptr, nanos uint64, stream uintptr) {
 	}
 }
 
+func (p *gstVideo) prerollProgress() {
+	if p.w != nil && p.v != nil && p.v.video != nil && p.v.video.player == p && !p.v.video.loaded && !p.v.video.failed {
+		p.w.startLoadTimeout(p.v)
+	}
+}
+
 func videoMediaInfo(_, info, stream uintptr) {
-	if gstVideos[stream] == nil {
+	p := gstVideos[stream]
+	if p == nil {
 		return
 	}
 	videoPrepare(stream, info, false)
+	if info != 0 && !p.prerollInfo {
+		p.prerollInfo = true
+		p.prerollProgress()
+	}
 }
 
 func videoStateChanged(_ uintptr, state int32, stream uintptr) {
-	if gstVideos[stream] == nil {
+	p := gstVideos[stream]
+	if p == nil {
 		return
 	}
 	const paused = 2 // GST_PLAY_STATE_PAUSED
 	if state >= paused && gtkMediaStreamIsPrepared(stream) == 0 {
 		videoPrepareCurrent(stream)
+	}
+	if state > p.prerollState {
+		p.prerollState = state
+		p.prerollProgress()
 	}
 }
 
@@ -623,7 +654,15 @@ func videoStreamEnd(_, stream uintptr) {
 }
 
 func videoStreamBuffer(_ uintptr, percent int32, stream uintptr) {
-	if p := gstVideos[stream]; p != nil && p.v != nil && p.v.video != nil && !p.v.video.failed {
+	p := gstVideos[stream]
+	if p == nil {
+		return
+	}
+	if percent > p.prerollBuffer {
+		p.prerollBuffer = percent
+		p.prerollProgress()
+	}
+	if p.v != nil && p.v.video != nil && !p.v.video.failed {
 		p.w.videoBuffer(p.v, percent < 100)
 	}
 }

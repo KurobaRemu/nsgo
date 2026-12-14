@@ -91,6 +91,7 @@ var (
 	cbVideoEnded           uintptr
 	cbVideoError           uintptr
 	cbVideoProgress        uintptr
+	cbVideoLoadTimeout     uintptr
 
 	cbSettingsChanged       uintptr
 	cbAccentChanged         uintptr

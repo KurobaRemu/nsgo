@@ -9,6 +9,10 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/engine"
 )
 
 func TestBackdropReleaseAndClear(t *testing.T) {
@@ -454,5 +458,285 @@ func TestCloseStreamStopsProgressTimer(t *testing.T) {
 	}
 	if _, ok := videoTimers.Load(timerData); ok {
 		t.Fatal("timerData remained in videoTimers after closeStream")
+	}
+}
+
+func TestCloseStreamStopsLoadTimeout(t *testing.T) {
+	origSourceRemove := gSourceRemove
+	origDisconnect := gSignalHandlerDisconnect
+	origSetPlaying := gtkMediaStreamSetPlaying
+	origMediaClear := gtkMediaFileClear
+	origUnref := gObjectUnref
+	t.Cleanup(func() {
+		gSourceRemove = origSourceRemove
+		gSignalHandlerDisconnect = origDisconnect
+		gtkMediaStreamSetPlaying = origSetPlaying
+		gtkMediaFileClear = origMediaClear
+		gObjectUnref = origUnref
+	})
+
+	var removed []uint32
+	gSourceRemove = func(id uint32) { removed = append(removed, id) }
+	gSignalHandlerDisconnect = func(uintptr, uint64) {}
+	gtkMediaStreamSetPlaying = func(uintptr, int32) {}
+	gtkMediaFileClear = func(uintptr) {}
+	gObjectUnref = func(uintptr) {}
+
+	w := &window{natives: map[uintptr]*view{}}
+	v := &view{id: 2, win: w, video: &video{stream: 0x888}}
+	loadData := registerVideo(w, v)
+	v.video.loadTimer = 99
+	v.video.loadTimerData = loadData
+	w.natives[0x888] = v
+
+	w.closeStream(v)
+
+	if !slices.Equal(removed, []uint32{99}) {
+		t.Fatalf("removed sources = %v, want [99]", removed)
+	}
+	if v.video.loadTimer != 0 || v.video.loadTimerData != 0 {
+		t.Fatalf("load timer not cleared: timer=%d data=%d", v.video.loadTimer, v.video.loadTimerData)
+	}
+	if _, ok := videoTimers.Load(loadData); ok {
+		t.Fatal("loadTimerData remained in videoTimers after closeStream")
+	}
+}
+
+func TestVideoPrerollProgressResetsTimeoutMonotonically(t *testing.T) {
+	origTimeoutAdd := gTimeoutAdd
+	origSourceRemove := gSourceRemove
+	origPrepared := gtkMediaStreamIsPrepared
+	origMediaDuration := videoGST.mediaDuration
+	origSeekable := videoGST.seekable
+	origCurrentInfo := videoGST.currentInfo
+	origPrerollTimeout := videoPrerollTimeout
+	t.Cleanup(func() {
+		gTimeoutAdd = origTimeoutAdd
+		gSourceRemove = origSourceRemove
+		gtkMediaStreamIsPrepared = origPrepared
+		videoGST.mediaDuration = origMediaDuration
+		videoGST.seekable = origSeekable
+		videoGST.currentInfo = origCurrentInfo
+		videoPrerollTimeout = origPrerollTimeout
+	})
+
+	var nextID uint32 = 100
+	var added []uint32
+	var removed []uint32
+	gTimeoutAdd = func(_ uint32, _ uintptr, _ uintptr) uint32 {
+		nextID++
+		added = append(added, nextID)
+		return nextID
+	}
+	gSourceRemove = func(id uint32) { removed = append(removed, id) }
+	gtkMediaStreamIsPrepared = func(uintptr) int32 { return 0 }
+	videoGST.mediaDuration = func(uintptr) uint64 { return 0 }
+	videoGST.seekable = func(uintptr) int32 { return 1 }
+	videoGST.currentInfo = func(uintptr) uintptr { return 0 }
+	videoPrerollTimeout = 5 * time.Second
+
+	eng := engine.Start(noopPlatform{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{})
+	defer eng.Close()
+
+	const stream uintptr = 0x5151
+	w := &window{engine: eng}
+	v := &view{id: 10, win: w, events: 1 << driver.EventBuffer}
+	p := &gstVideo{w: w, v: v, stream: stream}
+	v.video = &video{stream: stream, player: p}
+	gstVideos[stream] = p
+	t.Cleanup(func() {
+		delete(gstVideos, stream)
+		w.stopLoadTimeout(v.video)
+	})
+
+	w.startLoadTimeout(v)
+	if len(added) != 1 {
+		t.Fatalf("initial startLoadTimeout added %d timers, want 1", len(added))
+	}
+
+	// 0% buffering is not forward progress.
+	videoStreamBuffer(0, 0, stream)
+	if len(added) != 1 {
+		t.Fatalf("0%% buffering reset timeout: added=%v", added)
+	}
+	// Monotonic buffering progress resets the timer; equal or lower values do not.
+	videoStreamBuffer(0, 20, stream)
+	videoStreamBuffer(0, 20, stream)
+	videoStreamBuffer(0, 10, stream)
+	videoStreamBuffer(0, 50, stream)
+	if len(added) != 3 {
+		t.Fatalf("buffering progress resets = %d, want 3 (added=%v)", len(added), added)
+	}
+
+	// Forward state transitions reset once per higher state.
+	videoStateChanged(0, 1, stream) // GST_PLAY_STATE_BUFFERING
+	videoStateChanged(0, 1, stream)
+	videoStateChanged(0, 0, stream)
+	videoStateChanged(0, 2, stream) // GST_PLAY_STATE_PAUSED
+	if len(added) != 5 {
+		t.Fatalf("state progress resets = %d, want 5 (added=%v)", len(added), added)
+	}
+
+	// Media info resets once before loaded.
+	videoMediaInfo(0, 0x1234, stream)
+	videoMediaInfo(0, 0x1234, stream)
+	if len(added) != 6 {
+		t.Fatalf("media info resets = %d, want 6 (added=%v)", len(added), added)
+	}
+
+	// Once loaded, further signals do not arm a new load timeout.
+	v.video.loaded = true
+	w.stopLoadTimeout(v.video)
+	beforeLoaded := len(added)
+	videoStreamBuffer(0, 100, stream)
+	videoStateChanged(0, 3, stream)
+	if len(added) != beforeLoaded {
+		t.Fatalf("signals after loaded re-armed timeout: before=%d after=%d", beforeLoaded, len(added))
+	}
+	if len(removed) != len(added) {
+		t.Fatalf("removed %d timers, added %d", len(removed), len(added))
+	}
+}
+
+func TestVideoLoadTimeoutReportsErrorAndRetiresPlayer(t *testing.T) {
+	origTimeoutAdd := gTimeoutAdd
+	origSourceRemove := gSourceRemove
+	origDisconnect := gSignalHandlerDisconnect
+	origSetPlaying := gtkMediaStreamSetPlaying
+	origMediaClear := gtkMediaFileClear
+	origUnref := gObjectUnref
+	origGtkError := videoGST.gtkError
+	origFindSource := videoGST.findSource
+	origDestroySource := videoGST.destroySource
+	origPipeline := videoGST.pipeline
+	origElementState := videoGST.elementState
+	origRunDispose := videoGST.runDispose
+	origPrerollTimeout := videoPrerollTimeout
+	t.Cleanup(func() {
+		gTimeoutAdd = origTimeoutAdd
+		gSourceRemove = origSourceRemove
+		gSignalHandlerDisconnect = origDisconnect
+		gtkMediaStreamSetPlaying = origSetPlaying
+		gtkMediaFileClear = origMediaClear
+		gObjectUnref = origUnref
+		videoGST.gtkError = origGtkError
+		videoGST.findSource = origFindSource
+		videoGST.destroySource = origDestroySource
+		videoGST.pipeline = origPipeline
+		videoGST.elementState = origElementState
+		videoGST.runDispose = origRunDispose
+		videoPrerollTimeout = origPrerollTimeout
+	})
+
+	var disposed atomic.Bool
+	var clearCalls int
+	var removed []uint32
+	gTimeoutAdd = func(_ uint32, _ uintptr, _ uintptr) uint32 { return 77 }
+	gSourceRemove = func(id uint32) { removed = append(removed, id) }
+	gSignalHandlerDisconnect = func(uintptr, uint64) {}
+	gtkMediaStreamSetPlaying = func(uintptr, int32) {}
+	gtkMediaFileClear = func(uintptr) { clearCalls++ }
+	gObjectUnref = func(uintptr) {}
+	videoGST.gtkError = nil
+	videoGST.findSource = func(uintptr, uintptr) uintptr { return 0 }
+	videoGST.destroySource = func(uintptr) {}
+	videoGST.pipeline = func(uintptr) uintptr { return 0x333 }
+	videoGST.elementState = func(_ uintptr, state, pending *int32, _ uint64) int32 {
+		*state, *pending = 3, 0
+		return 1
+	}
+	videoGST.runDispose = func(uintptr) { disposed.Store(true) }
+	videoPrerollTimeout = 100 * time.Millisecond
+
+	events := make(chan driver.Event, 4)
+	eng := engine.Start(noopPlatform{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{
+		Event: func(_ uint32, ev driver.Event) {
+			events <- ev
+		},
+	})
+	defer eng.Close()
+
+	const stream uintptr = 0x6262
+	w := &window{engine: eng, natives: map[uintptr]*view{}}
+	v := &view{
+		id:     11,
+		win:    w,
+		events: (1 << driver.EventError) | (1 << driver.EventBuffer),
+	}
+	p := &gstVideo{w: w, v: v, stream: stream, play: 0x111, adapter: 0x222}
+	v.video = &video{
+		stream:    stream,
+		player:    p,
+		buffering: true,
+		config:    driver.VideoConfig{Source: "https://video.example/stalled.webm"},
+	}
+	w.natives[stream] = v
+	gstVideos[stream] = p
+	t.Cleanup(func() { delete(gstVideos, stream) })
+
+	w.startLoadTimeout(v)
+	staleData := v.video.loadTimerData
+	// Re-arming replaces loadTimerData; firing the stale token must be a no-op.
+	w.startLoadTimeout(v)
+	activeData := v.video.loadTimerData
+	if got := videoLoadTimeoutCallback(staleData); got != 0 {
+		t.Fatalf("stale callback returned %d, want 0", got)
+	}
+	if v.video.failed {
+		t.Fatal("stale timeout marked video failed")
+	}
+
+	if got := videoLoadTimeoutCallback(activeData); got != 0 {
+		t.Fatalf("active callback returned %d, want 0", got)
+	}
+	if !v.video.failed {
+		t.Fatal("timeout did not mark video failed")
+	}
+	if v.video.loadTimer != 0 || v.video.loadTimerData != 0 {
+		t.Fatalf("timeout did not clear timer state: timer=%d data=%d", v.video.loadTimer, v.video.loadTimerData)
+	}
+	if _, ok := gstVideos[stream]; ok {
+		t.Fatal("timeout did not detach stream from gstVideos")
+	}
+	if p.play != 0 {
+		t.Fatalf("timeout did not retire play handle: %#x", p.play)
+	}
+
+	// Collect buffering-off and error events.
+	var gotBufferOff, gotError bool
+	deadline := time.After(2 * time.Second)
+	for !(gotBufferOff && gotError) {
+		select {
+		case ev := <-events:
+			switch ev.Kind {
+			case driver.EventBuffer:
+				if !ev.Buffering {
+					gotBufferOff = true
+				}
+			case driver.EventError:
+				if ev.Index != driver.VideoErrorOther || ev.Text != videoPrerollTimeoutMessage {
+					t.Fatalf("unexpected error event: %+v", ev)
+				}
+				gotError = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for events: bufferOff=%v error=%v", gotBufferOff, gotError)
+		}
+	}
+
+	// Closing the stream after timeout must not call gtkMediaFileClear on NsgoMediaStream
+	// and must not call gSourceRemove on the already-expired loadTimer.
+	removedBeforeClose := len(removed)
+	w.closeStream(v)
+	if clearCalls != 0 {
+		t.Fatalf("closeStream called gtkMediaFileClear %d times on NsgoMediaStream", clearCalls)
+	}
+	if len(removed) != removedBeforeClose {
+		t.Fatalf("closeStream removed expired loadTimer again: removed=%v", removed)
+	}
+	for wait := time.Now().Add(2 * time.Second); !disposed.Load() && time.Now().Before(wait); time.Sleep(5 * time.Millisecond) {
+	}
+	if !disposed.Load() {
+		t.Fatal("retired player was not disposed")
 	}
 }
