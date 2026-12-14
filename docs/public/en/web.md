@@ -14,7 +14,7 @@ nsgo build -target web
 Serve the output folder over HTTP. Cache generated files with content hashes forever; revalidate the entry files and fixed-path public files ([caching and repeat visits](#caching-and-repeat-visits)).
 
 - A strict Content Security Policy works: `script-src 'self' 'wasm-unsafe-eval'`, with no inline styles needed on modern browsers.
-- `index.html` preloads the WebAssembly module (`<link rel="preload" as="fetch" crossorigin>`) and `modulepreload`s the loader so the download starts with the page.
+- `index.html` preloads the WebAssembly module (`<link rel="preload" as="fetch">`) and `modulepreload`s the loader so the download starts with the page.
 - A release writes `.wasm.gzip` beside `.wasm` and decodes it in the browser with `DecompressionStream`, so static hosts that do not negotiate `Content-Encoding` still transfer the compressed module. Hosts that also send `Content-Encoding: gzip` keep working; `.wasm.br` and `.wasm.gz` remain for servers that negotiate encoding on `.wasm`.
 - Choose the client-decoded copy with `web.compress` in `nsgo.yaml`: `gzip` (default), `brotli` (uses `DecompressionStream("br")` where available and falls back to plain `.wasm`), or `off`.
 

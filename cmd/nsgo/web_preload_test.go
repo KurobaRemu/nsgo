@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -98,7 +99,7 @@ func TestIndexHTMLPreloads(t *testing.T) {
 		}
 		html := out.String()
 		for _, want := range []string{
-			`<link rel="preload" href="app.1.wasm.gzip" as="fetch" crossorigin>`,
+			`<link rel="preload" href="app.1.wasm.gzip" as="fetch">`,
 			`<link rel="modulepreload" href="mount.1.js">`,
 			`<link rel="modulepreload" href="nsgo.1.js">`,
 			`<link rel="modulepreload" href="host.1.js">`,
@@ -106,6 +107,9 @@ func TestIndexHTMLPreloads(t *testing.T) {
 			if !strings.Contains(html, want) {
 				t.Errorf("index.html missing %q:\n%s", want, html)
 			}
+		}
+		if strings.Contains(html, `href="app.1.wasm.gzip" as="fetch" crossorigin`) {
+			t.Errorf("index.html must not emit crossorigin on same-origin fetch preload:\n%s", html)
 		}
 		if strings.Index(html, `<link rel="preload" href="app.1.wasm.gzip"`) > strings.Index(html, `<script src="wasm_exec.1.js">`) {
 			t.Errorf("wasm preload appears after wasm_exec.js:\n%s", html)
@@ -127,11 +131,227 @@ func TestIndexHTMLPreloads(t *testing.T) {
 			t.Fatal(err)
 		}
 		html := out.String()
-		want := `<link rel="preload" href="app.wasm" as="fetch" type="application/wasm" crossorigin>`
+		want := `<link rel="preload" href="app.wasm" as="fetch" type="application/wasm">`
 		if !strings.Contains(html, want) {
 			t.Errorf("index.html missing %q:\n%s", want, html)
 		}
+		if strings.Contains(html, `type="application/wasm" crossorigin`) {
+			t.Errorf("index.html must not emit crossorigin on same-origin fetch preload:\n%s", html)
+		}
 	})
+}
+
+func TestWebWasmFetchInitPreloadMatching(t *testing.T) {
+	jsBin := findJSRuntime(t)
+
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "nsgo.mjs"), loaderJS, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	harness := `
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const workDir = process.argv[2];
+const { mount } = await import(pathToFileURL(path.join(workDir, "nsgo.mjs")).href);
+
+const minimalWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+const gzStream = new Response(minimalWasm).body.pipeThrough(new CompressionStream("gzip"));
+const minimalGzip = new Uint8Array(await new Response(gzStream).arrayBuffer());
+
+function makeLink(hrefAttr, baseURI, attrs = {}) {
+  return {
+    href: new URL(hrefAttr, baseURI).href,
+    hasAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(attrs, name);
+    },
+    getAttribute(name) {
+      if (name === "href") return hrefAttr;
+      return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null;
+    },
+  };
+}
+
+function makeResponse(bytes, { status = 200, type = "basic", contentType = "application/octet-stream" } = {}) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    type,
+    headers: new Headers({ "Content-Type": contentType }),
+    body: new ReadableStream({
+      start(c) {
+        if (bytes.byteLength > 0) c.enqueue(bytes);
+        c.close();
+      },
+    }),
+    async arrayBuffer() {
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    },
+  };
+}
+
+globalThis.Go = class {
+  argv = [];
+  env = {};
+  importObject = {};
+  run() {}
+};
+
+async function runCase({ pageURL, baseURI = pageURL, origin = new URL(pageURL).origin, links = [], mountURL = null, config, respond }) {
+  const calls = [];
+  globalThis.location = { href: pageURL, origin, search: "" };
+  globalThis.document = {
+    baseURI,
+    querySelector() { return null; },
+    querySelectorAll(sel) {
+      assert.equal(sel, 'link[rel~="preload"][as="fetch" i]');
+      return links;
+    },
+  };
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), hasInit: arguments.length > 1 || init !== undefined, init });
+    return respond(String(url), init, calls.length);
+  };
+  const player = await mount(null, mountURL, { config, onProgress() {} });
+  player.unmount();
+  return calls;
+}
+
+// 1. Same-origin preload without crossorigin uses mode: "no-cors", credentials: "include".
+{
+  const base = "https://example.com/";
+  const calls = await runCase({
+    pageURL: base,
+    links: [makeLink("app.1.wasm.gzip", base)],
+    config: { wasm: "app.1.wasm", wasmSize: minimalWasm.byteLength, wasmGzip: "app.1.wasm.gzip", wasmGzipSize: minimalGzip.byteLength, exec: "wasm_exec.js" },
+    respond: () => makeResponse(minimalGzip),
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://example.com/app.1.wasm.gzip");
+  assert.deepEqual(calls[0].init, { mode: "no-cors", credentials: "include" });
+}
+
+// 2. Respects <base href="/sub/"> when matching preloads.
+{
+  const pageURL = "https://example.com/index.html";
+  const baseURI = "https://example.com/sub/";
+  const calls = await runCase({
+    pageURL,
+    baseURI,
+    links: [makeLink("app.1.wasm.gzip", baseURI)],
+    config: { wasm: "app.1.wasm", wasmSize: minimalWasm.byteLength, wasmGzip: "app.1.wasm.gzip", wasmGzipSize: minimalGzip.byteLength, exec: "wasm_exec.js" },
+    respond: () => makeResponse(minimalGzip),
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://example.com/sub/app.1.wasm.gzip");
+  assert.deepEqual(calls[0].init, { mode: "no-cors", credentials: "include" });
+}
+
+// 3. Same-origin preload WITH crossorigin (anonymous) keeps default fetch(url).
+{
+  const base = "https://example.com/";
+  const calls = await runCase({
+    pageURL: base,
+    links: [makeLink("app.1.wasm.gzip", base, { crossorigin: "" })],
+    config: { wasm: "app.1.wasm", wasmSize: minimalWasm.byteLength, wasmGzip: "app.1.wasm.gzip", wasmGzipSize: minimalGzip.byteLength, exec: "wasm_exec.js" },
+    respond: () => makeResponse(minimalGzip),
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].init, undefined);
+}
+
+// 4. Same-origin preload with crossorigin="use-credentials" matches mode: "cors", credentials: "include".
+{
+  const base = "https://example.com/";
+  const calls = await runCase({
+    pageURL: base,
+    links: [makeLink("app.1.wasm.gzip", base, { crossorigin: "use-credentials" })],
+    config: { wasm: "app.1.wasm", wasmSize: minimalWasm.byteLength, wasmGzip: "app.1.wasm.gzip", wasmGzipSize: minimalGzip.byteLength, exec: "wasm_exec.js" },
+    respond: () => makeResponse(minimalGzip),
+  });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].init, { mode: "cors", credentials: "include" });
+}
+
+// 5. Cross-origin CDN fetch never uses mode: "no-cors".
+{
+  const pageURL = "https://app.example.com/";
+  const cdnURL = "https://cdn.example.com/nsgo.json";
+  const calls = await runCase({
+    pageURL,
+    mountURL: cdnURL,
+    links: [makeLink("https://cdn.example.com/app.1.wasm.gzip", pageURL)],
+    config: { wasm: "app.1.wasm", wasmSize: minimalWasm.byteLength, wasmGzip: "app.1.wasm.gzip", wasmGzipSize: minimalGzip.byteLength, exec: "wasm_exec.js" },
+    respond: () => makeResponse(minimalGzip),
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://cdn.example.com/app.1.wasm.gzip");
+  assert.equal(calls[0].init, undefined);
+}
+
+// 6. Opaque origin ("null") never uses mode: "no-cors".
+{
+  const base = "https://example.com/";
+  const calls = await runCase({
+    pageURL: base,
+    origin: "null",
+    links: [makeLink("app.1.wasm.gzip", base)],
+    config: { wasm: "app.1.wasm", wasmSize: minimalWasm.byteLength, wasmGzip: "app.1.wasm.gzip", wasmGzipSize: minimalGzip.byteLength, exec: "wasm_exec.js" },
+    respond: () => makeResponse(minimalGzip),
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].init, undefined);
+}
+
+// 7. Opaque response on a no-cors fetch (e.g. cross-origin redirect) retries with default CORS fetch.
+{
+  const base = "https://example.com/";
+  const calls = await runCase({
+    pageURL: base,
+    links: [makeLink("app.1.wasm.gzip", base)],
+    config: { wasm: "app.1.wasm", wasmSize: minimalWasm.byteLength, wasmGzip: "app.1.wasm.gzip", wasmGzipSize: minimalGzip.byteLength, exec: "wasm_exec.js" },
+    respond: (_url, init) => {
+      if (init?.mode === "no-cors") {
+        return makeResponse(new Uint8Array(0), { status: 0, type: "opaque" });
+      }
+      return makeResponse(minimalGzip);
+    },
+  });
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].init, { mode: "no-cors", credentials: "include" });
+  assert.equal(calls[1].init, undefined);
+}
+
+// 8. Fallback to unpreloaded plain .wasm uses default fetch(url).
+{
+  const base = "https://example.com/";
+  const calls = await runCase({
+    pageURL: base,
+    links: [makeLink("app.1.wasm.gzip", base)],
+    config: { wasm: "app.1.wasm", wasmSize: minimalWasm.byteLength, wasmGzip: "app.1.wasm.gzip", wasmGzipSize: minimalGzip.byteLength, exec: "wasm_exec.js" },
+    respond: (url) => {
+      if (url.endsWith(".wasm.gzip")) {
+        return makeResponse(new Uint8Array(0), { status: 404 });
+      }
+      return makeResponse(minimalWasm, { contentType: "application/wasm" });
+    },
+  });
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].init, { mode: "no-cors", credentials: "include" });
+  assert.equal(calls[1].url, "https://example.com/app.1.wasm");
+  assert.equal(calls[1].init, undefined);
+}
+`
+	harnessPath := filepath.Join(workDir, "harness.mjs")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(jsBin, harnessPath, workDir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("nsgo.js preload fetch matching test failed: %v\n%s", err, out)
+	}
 }
 
 func TestWebWasmCompressedClientDecodeAndPreload(t *testing.T) {
@@ -213,7 +433,7 @@ func TestWebWasmCompressedClientDecodeAndPreload(t *testing.T) {
 	}
 
 	bootScript := fmt.Sprintf(`<!doctype html><html><head>
-<link rel="preload" href="%s" as="fetch" crossorigin>
+<link rel="preload" href="%s" as="fetch">
 <link rel="modulepreload" href="nsgo.js">
 </head><body><script type="module">
 import { mount } from "./nsgo.js";
@@ -265,6 +485,7 @@ mount(null, "nsgo.json", {
 
 		var netMu sync.Mutex
 		var wasmReqTime, configRespTime float64
+		var preloadWarnings []string
 		reqURL := map[string]string{}
 		b.mu.Lock()
 		prevOn := b.on
@@ -273,6 +494,18 @@ mount(null, "nsgo.json", {
 				return
 			}
 			switch m.Method {
+			case "Log.entryAdded":
+				var ev struct {
+					Entry struct {
+						Level string `json:"level"`
+						Text  string `json:"text"`
+					} `json:"entry"`
+				}
+				if json.Unmarshal(m.Params, &ev) == nil && strings.Contains(ev.Entry.Text, "preload") {
+					netMu.Lock()
+					preloadWarnings = append(preloadWarnings, ev.Entry.Text)
+					netMu.Unlock()
+				}
 			case "Network.requestWillBeSent":
 				var ev struct {
 					RequestID string  `json:"requestId"`
@@ -309,6 +542,9 @@ mount(null, "nsgo.json", {
 			b.on = prevOn
 			b.mu.Unlock()
 		}()
+		if _, err := pg.call("Log.enable", nil); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := pg.call("Network.enable", nil); err != nil {
 			t.Fatal(err)
 		}
@@ -330,7 +566,11 @@ mount(null, "nsgo.json", {
 
 		netMu.Lock()
 		gotWasmReq, gotConfigResp := wasmReqTime, configRespTime
+		gotWarnings := append([]string(nil), preloadWarnings...)
 		netMu.Unlock()
+		if len(gotWarnings) > 0 {
+			t.Errorf("browser reported preload warnings: %v", gotWarnings)
+		}
 		if gotWasmReq == 0 || gotConfigResp == 0 {
 			t.Fatalf("missing network timestamps: wasmReq=%v configResp=%v", gotWasmReq, gotConfigResp)
 		}
@@ -420,7 +660,7 @@ mount(null, "nsgo.json", {
 
 	t.Run("plain wasm preload with application/wasm type is reused", func(t *testing.T) {
 		plainPage := `<!doctype html><html><head>
-<link rel="preload" href="app.wasm" as="fetch" type="application/wasm" crossorigin>
+<link rel="preload" href="app.wasm" as="fetch" type="application/wasm">
 <link rel="modulepreload" href="nsgo.js">
 </head><body><script type="module">
 import { mount } from "./nsgo.js";
@@ -461,6 +701,42 @@ mount(null, "nsgo.json").catch((e) => { window.failure = String(e?.message ?? e)
 		waitDone(pg)
 		if plainHits.Load() != 1 {
 			t.Errorf("plainHits = %d, want 1 (preload reused)", plainHits.Load())
+		}
+	})
+
+	t.Run("custom page with crossorigin preload still reuses preload", func(t *testing.T) {
+		corsPage := strings.Replace(bootScript,
+			fmt.Sprintf(`<link rel="preload" href="%s" as="fetch">`, copies.gzipPath),
+			fmt.Sprintf(`<link rel="preload" href="%s" as="fetch" crossorigin>`, copies.gzipPath),
+			1)
+		files := http.FileServer(http.Dir(dir))
+		var gzipHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/":
+				w.Header().Set("Content-Type", "text/html")
+				fmt.Fprint(w, corsPage)
+			case "/nsgo.json":
+				time.Sleep(100 * time.Millisecond)
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, nsgoJSON)
+			case "/" + copies.gzipPath:
+				gzipHits.Add(1)
+				files.ServeHTTP(w, r)
+			default:
+				files.ServeHTTP(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		pg, closeTab := openTab()
+		defer closeTab()
+		if _, err := pg.call("Page.navigate", map[string]any{"url": srv.URL + "/"}); err != nil {
+			t.Fatal(err)
+		}
+		waitDone(pg)
+		if gzipHits.Load() != 1 {
+			t.Errorf("gzipHits = %d, want 1 (crossorigin preload reused)", gzipHits.Load())
 		}
 	})
 
@@ -626,12 +902,15 @@ func main() {
 	}
 	indexStr := string(indexBytes)
 	for _, want := range []string{
-		fmt.Sprintf(`<link rel="preload" href="%s" as="fetch" crossorigin>`, app.WasmGzip),
+		fmt.Sprintf(`<link rel="preload" href="%s" as="fetch">`, app.WasmGzip),
 		fmt.Sprintf(`<link rel="modulepreload" href="%s">`, app.Loader),
 	} {
 		if !strings.Contains(indexStr, want) {
 			t.Errorf("index.html missing %q:\n%s", want, indexStr)
 		}
+	}
+	if strings.Contains(indexStr, fmt.Sprintf(`href="%s" as="fetch" crossorigin`, app.WasmGzip)) {
+		t.Errorf("index.html must not emit crossorigin on same-origin fetch preload:\n%s", indexStr)
 	}
 
 	b, err := startBrowser(ctx)

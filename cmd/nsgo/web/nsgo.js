@@ -701,11 +701,56 @@ async function instantiateWasm(config, at, imports, report, timings) {
   }
 }
 
+// wasmFetchInit matches the request mode and credentials of a same-origin
+// <link rel="preload" as="fetch"> so WebKit and Chromium reuse the preload
+// instead of issuing a second download. WebKit attaches an Origin header to
+// same-origin crossorigin preloads that fetch() omits, so nsgo's index.html
+// omits crossorigin and relies on matching no-cors/include on same-origin.
+function wasmFetchInit(url) {
+  if (typeof document === "undefined" || typeof location === "undefined") return undefined;
+  if (!location.origin || location.origin === "null") return undefined;
+  let parsed;
+  try {
+    parsed = new URL(url, location.href);
+  } catch {
+    return undefined;
+  }
+  if (parsed.origin !== location.origin) return undefined;
+  const links = document.querySelectorAll?.('link[rel~="preload"][as="fetch" i]');
+  if (!links) return undefined;
+  for (const link of links) {
+    let href = link.href;
+    if (!href) {
+      const attr = link.getAttribute?.("href");
+      if (!attr) continue;
+      try {
+        href = new URL(attr, document.baseURI ?? location.href).href;
+      } catch {
+        continue;
+      }
+    }
+    if (href !== parsed.href) continue;
+    if (!link.hasAttribute?.("crossorigin")) {
+      return { mode: "no-cors", credentials: "include" };
+    }
+    const cors = (link.getAttribute?.("crossorigin") ?? "").toLowerCase();
+    if (cors === "use-credentials") {
+      return { mode: "cors", credentials: "include" };
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
 async function loadWasmCandidate(candidate, size, imports, report, timings) {
   timings.fetchStart = markTime("nsgo:wasm-fetch-start");
   timings.responseEnd = 0;
   timings.compileEnd = 0;
-  const response = await fetch(candidate.url);
+  const init = wasmFetchInit(candidate.url);
+  let response = await (init ? fetch(candidate.url, init) : fetch(candidate.url));
+  if (init?.mode === "no-cors" && response.type === "opaque") {
+    response = await fetch(candidate.url);
+  }
   if (!response.ok) {
     const err = new Error(`${candidate.url} could not be loaded (HTTP ${response.status})`);
     err.httpStatus = response.status;

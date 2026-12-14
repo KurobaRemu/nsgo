@@ -2567,7 +2567,7 @@ var indexHTML = template.Must(template.New("index").Parse(`<!doctype html>
 {{- end}}
 {{- end}}
 {{- if .WasmPreload}}
-<link rel="preload" href="{{.WasmPreload}}" as="fetch"{{if .WasmPreloadType}} type="{{.WasmPreloadType}}"{{end}} crossorigin>
+<link rel="preload" href="{{.WasmPreload}}" as="fetch"{{if .WasmPreloadType}} type="{{.WasmPreloadType}}"{{end}}>
 {{- end}}
 {{- if .Module}}
 <link rel="modulepreload" href="{{.Module}}">
