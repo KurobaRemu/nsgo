@@ -35,6 +35,9 @@ func (d *ValueDrag) Value() core.DragValue {
 func (a *App) StartValueDrag(selector string) *ValueDrag {
 	a.t.Helper()
 	a.step("startValueDrag(%s)", selector)
+	if a.target != nil {
+		a.t.Skipf("nsgotest: the test reports what a platform would (%s): it runs headless only", a.stepName)
+	}
 	v := a.pick(selector, "view dragging a value", func(m *View) (*View, bool) {
 		for p := m; p != nil; p = p.Parent {
 			if p.Props.DragValue != nil && p.Props.DragValue.Type != "" {
@@ -73,6 +76,9 @@ func (a *App) DragValueTo(fromSelector string, target *Surface, toSelector strin
 func (a *App) DropValue(selector string, value core.DragValue) {
 	a.t.Helper()
 	a.step("dropValue(%s)", selector)
+	if a.target != nil {
+		a.t.Skipf("nsgotest: the test reports what a platform would (%s): it runs headless only", a.stepName)
+	}
 	if value.Type == "" {
 		a.t.Fatalf("nsgotest: DropValue requires a non-empty DragValue.Type")
 	}

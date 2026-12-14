@@ -142,6 +142,16 @@ func (s *surface) valueDropTarget(info objc.ID, valueType string) (*view, driver
 	return nil, driver.Point{}, driver.Point{}
 }
 
+// dispatchValueDrag sends a non-mask value-drag event about v directly to the
+// engine (EventValueDrag* sit outside EventMask, so view.report would drop them).
+func (v *view) dispatchValueDrag(e driver.Event) {
+	if v == nil || v.surface == nil || v.surface.engine == nil {
+		return
+	}
+	e.ID = v.id
+	v.surface.engine.Dispatch(e)
+}
+
 // setValueDragTarget updates the hovered value-drop destination, reporting
 // leave, enter or move events.
 func (s *surface) setValueDragTarget(v *view, valueType string, local, page driver.Point) {
@@ -149,12 +159,12 @@ func (s *surface) setValueDragTarget(v *view, valueType string, local, page driv
 		if v != nil {
 			s.valueDragLocal = local
 			s.valueDragPage = page
-			v.report(driver.Event{Kind: driver.EventValueDragMove, Text: valueType, Point: local, Page: page})
+			v.dispatchValueDrag(driver.Event{Kind: driver.EventValueDragMove, Text: valueType, Point: local, Page: page})
 		}
 		return
 	}
 	if old := s.valueDragTarget; old != nil {
-		old.report(driver.Event{Kind: driver.EventValueDragLeave, Text: s.activeDragValueType(), Point: s.valueDragLocal, Page: s.valueDragPage})
+		old.dispatchValueDrag(driver.Event{Kind: driver.EventValueDragLeave, Text: s.activeDragValueType(), Point: s.valueDragLocal, Page: s.valueDragPage})
 	}
 	s.valueDragTarget = v
 	if v == nil {
@@ -164,7 +174,7 @@ func (s *surface) setValueDragTarget(v *view, valueType string, local, page driv
 	}
 	s.valueDragLocal = local
 	s.valueDragPage = page
-	v.report(driver.Event{Kind: driver.EventValueDragEnter, Text: valueType, Point: local, Page: page})
+	v.dispatchValueDrag(driver.Event{Kind: driver.EventValueDragEnter, Text: valueType, Point: local, Page: page})
 }
 
 func valueDropOperation(mask uint) uint {
@@ -243,9 +253,11 @@ func draggingEntered(self objc.ID, cmd objc.SEL, info objc.ID) uint {
 		return 0
 	}
 	s := sv.surface
+	s.setValueDragTarget(nil, "", driver.Point{}, driver.Point{})
 	s.dragFiles = len(droppedFiles(info)) > 0
 	s.dragValue = nil
 	if !s.dragFiles {
+		s.enter(nil)
 		if val, ok := droppedValue(info); ok {
 			s.dragValue = &val
 		}
@@ -372,7 +384,7 @@ func performDrag(self objc.ID, _ objc.SEL, info objc.ID) bool {
 			s.valueDragLocal = local
 			s.valueDragPage = page
 		}
-		v.report(driver.Event{Kind: driver.EventValueDrop, Text: val.Type, Data: val.Data, Point: local, Page: page})
+		v.dispatchValueDrag(driver.Event{Kind: driver.EventValueDrop, Text: val.Type, Data: val.Data, Point: local, Page: page})
 		s.setValueDragTarget(nil, "", driver.Point{}, driver.Point{})
 		s.dragValue = nil
 		return true

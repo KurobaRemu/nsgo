@@ -271,7 +271,7 @@ func (s *surface) areaAt(event objc.ID) (area, press *view) {
 		switch {
 		case v.isEditor(n) || v.kind == driver.KindInput || v.kind == driver.KindWeb:
 			taken = true
-		case area == nil && v.events.Has(driver.EventPan):
+		case area == nil && (v.events.Has(driver.EventPan) || v.dragsFiles() || v.dragsValue()):
 			taken = true
 		case v.area && (area != nil || !taken):
 			area = v

@@ -62,6 +62,10 @@ func (v *view) dragValueOut(event objc.ID) {
 	item.Send(selRelease)
 	v.draggingValue = true
 	session := v.native.Send(sel("beginDraggingSessionWithItems:event:source:"), items, event, v.native)
+	if session == 0 {
+		v.draggingValue = false
+		return
+	}
 	session.Send(sel("setAnimatesToStartingPositionsOnCancelOrFail:"), false)
 }
 

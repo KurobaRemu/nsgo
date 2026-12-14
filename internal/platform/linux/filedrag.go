@@ -163,6 +163,15 @@ func (w *window) beginFileDrag(drag uintptr) {
 	}
 }
 
+// clearDragOut removes any in-process drag snapshot owned by w during shutdown
+// so closing the source window mid-drag never leaks an activeValueDrags entry.
+func (w *window) clearDragOut() {
+	if w.dragOut.drag != 0 {
+		delete(activeValueDrags, w.dragOut.drag)
+	}
+	w.dragOut = fileDragOut{}
+}
+
 // endFileDrag tells the view whose files or value were dragged what the
 // destination did with them.
 func (w *window) endFileDrag(drag uintptr) {
@@ -211,7 +220,7 @@ func fileDragPrepareCallback(source uintptr, x, y float64, data uintptr) uintptr
 }
 
 func fileDragBeginCallback(source, drag uintptr, data uintptr) {
-	if w := windowOf(data); w != nil {
+	if w := windowOf(data); w != nil && !w.closing.Load() {
 		w.beginFileDrag(drag)
 	}
 }
@@ -226,6 +235,10 @@ func fileDragCancelCallback(source, drag uintptr, reason int32, data uintptr) in
 func fileDragEndCallback(source, drag uintptr, deleteData int32, data uintptr) {
 	if w := windowOf(data); w != nil {
 		w.endFileDrag(drag)
+		return
+	}
+	if drag != 0 {
+		delete(activeValueDrags, drag)
 	}
 }
 

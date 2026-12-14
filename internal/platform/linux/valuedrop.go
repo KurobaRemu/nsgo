@@ -97,12 +97,14 @@ func (w *window) valueDropDestination(at driver.Point, valueType string) (dest *
 		return nil, driver.Point{}, driver.Point{}
 	}
 	scope := topModal(root)
+	hitPt := at
 	page = at
 	if scope != root {
 		origin := w.frameAt(scope.parent)
-		page = driver.Point{X: at.X - origin.X, Y: at.Y - origin.Y}
+		hitPt = driver.Point{X: at.X - origin.X, Y: at.Y - origin.Y}
+		page = scope.surfacePoint(at)
 	}
-	for v := hit(scope, page, func(*view) bool { return true }); v != nil; v = v.parent {
+	for v := hit(scope, hitPt, func(*view) bool { return true }); v != nil; v = v.parent {
 		if driver.MatchesValueDropType(&v.props, valueType) {
 			if v.props.Disabled {
 				return nil, driver.Point{}, driver.Point{}
@@ -228,7 +230,15 @@ func (w *window) handleValueDrop(drop uintptr, at driver.Point) bool {
 	gdkDropReadAsync(drop, mimes.array(), 0, 0, cbAsync, async(func(source, result uintptr) {
 		stream := gdkDropReadFinish(source, result, 0, 0)
 		if stream == 0 {
-			w.setValueDropOver(nil, "", driver.Point{}, driver.Point{})
+			if !w.closing.Load() {
+				w.setValueDropOver(nil, "", driver.Point{}, driver.Point{})
+			}
+			gdkDropFinish(drop, 0)
+			gObjectUnref(drop)
+			return
+		}
+		if w.closing.Load() {
+			closePasteStream(stream)
 			gdkDropFinish(drop, 0)
 			gObjectUnref(drop)
 			return
@@ -244,7 +254,9 @@ func (w *window) readValueDropChunk(drop, stream uintptr, v *view, valueType str
 		b := gInputStreamReadBytesFinish(source, result, 0)
 		if b == 0 {
 			closePasteStream(stream)
-			w.setValueDropOver(nil, "", driver.Point{}, driver.Point{})
+			if !w.closing.Load() {
+				w.setValueDropOver(nil, "", driver.Point{}, driver.Point{})
+			}
 			gdkDropFinish(drop, 0)
 			gObjectUnref(drop)
 			return
@@ -258,7 +270,9 @@ func (w *window) readValueDropChunk(drop, stream uintptr, v *view, valueType str
 				w.deliverValueDrop(v, valueType, buf, local, page)
 				gdkDropFinish(drop, action)
 			} else {
-				w.setValueDropOver(nil, "", driver.Point{}, driver.Point{})
+				if !w.closing.Load() {
+					w.setValueDropOver(nil, "", driver.Point{}, driver.Point{})
+				}
 				gdkDropFinish(drop, 0)
 			}
 			gObjectUnref(drop)
@@ -269,7 +283,9 @@ func (w *window) readValueDropChunk(drop, stream uintptr, v *view, valueType str
 		} else {
 			gBytesUnref(b)
 			closePasteStream(stream)
-			w.setValueDropOver(nil, "", driver.Point{}, driver.Point{})
+			if !w.closing.Load() {
+				w.setValueDropOver(nil, "", driver.Point{}, driver.Point{})
+			}
 			gdkDropFinish(drop, 0)
 			gObjectUnref(drop)
 			return

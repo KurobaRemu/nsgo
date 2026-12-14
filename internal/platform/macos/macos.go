@@ -3818,7 +3818,7 @@ func hitTest(self objc.ID, cmd objc.SEL, p apple.CGPoint) objc.ID {
 			if v.kind == driver.KindVideo && v.native != n {
 				return hit // the player's controls
 			}
-			if (v.pressable() || v.events.Has(driver.EventPan) || v.dragsFiles()) && v.native == n {
+			if (v.pressable() || v.events.Has(driver.EventPan) || v.dragsFiles() || v.dragsValue()) && v.native == n {
 				if v.glassInteractive && v.glassContent != 0 {
 					return v.glassContent
 				}
@@ -4552,11 +4552,11 @@ func cursorAt(hit, up objc.ID, loc apple.CGPoint) (cursor driver.Cursor, custom 
 // it is in an area, or selectable on its own, with no pressable or pan
 // ancestor between.
 func (v *view) selects() bool {
-	if v.kind != driver.KindText || v.selectable == driver.SelectableOff || v.events.Has(driver.EventPan) {
+	if v.kind != driver.KindText || v.selectable == driver.SelectableOff || v.events.Has(driver.EventPan) || v.dragsFiles() || v.dragsValue() {
 		return false
 	}
 	for n := v.up; n != nil; n = n.up {
-		if n.events.Has(driver.EventPan) || n.pressable() {
+		if n.events.Has(driver.EventPan) || n.pressable() || n.dragsFiles() || n.dragsValue() {
 			return false
 		}
 		if n.area {
