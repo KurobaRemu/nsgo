@@ -117,7 +117,7 @@ Set `ClipboardTextSerializer` on a `base/richeditor` plugin to choose the plain 
 
 Call `Ref.RevealPosition(pos, center)` on a `base/richeditor.Ref` to scroll a document position into view once layout settles—vertically centered when `center` is true, or at the nearest edge otherwise—without changing selection, focus, undo history or active composition.
 
-For a custom text control, `Ref.OpenEditMenu` opens the system's edit menu over a focused `core.Input`, and `Input.OnCaretDrag` receives `core.CaretDrag` offsets from a software keyboard's trackpad gesture (such as iOS's spacebar drag).
+For a custom text control, `Ref.SetSelection` selects UTF-16 offsets, `Ref.InsertText` replaces a focused field's selection as a native undoable edit without firing key, paste or composition events (macOS, iOS and the web), `Ref.OpenEditMenu` opens the system's edit menu over a focused `core.Input`, and `Input.OnCaretDrag` receives `core.CaretDrag` offsets from a software keyboard's trackpad gesture (such as iOS's spacebar drag).
 
 ## Code editing
 

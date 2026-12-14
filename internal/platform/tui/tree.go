@@ -289,6 +289,8 @@ func (t *tree) apply(b *driver.MountBatch) {
 				}
 			case driver.ItemSelection:
 				v.selection = driver.TextRange{Start: min(max(it.Selection.Start, 0), driver.UTF16Len(v.value)), End: min(max(it.Selection.End, 0), driver.UTF16Len(v.value))}
+			case driver.ItemInsertText:
+				// ItemInsertText is not implemented on this backend yet.
 			case driver.ItemFocus:
 				t.setFocus(v)
 			case driver.ItemBlur:

@@ -1192,3 +1192,283 @@ func TestFocusedInputConfigureKeepsFocus(t *testing.T) {
 		})
 	})
 }
+
+func setupInsertInput(t *testing.T, cfg driver.InputConfig) (*surface, *view, *[]driver.Event, objc.ID) {
+	t.Helper()
+	loadAppKit()
+	window := objc.ID(apple.Class("NSWindow")).Send(selAlloc).Send(sel("initWithContentRect:styleMask:backing:defer:"),
+		apple.Rect(0, 0, 360, 180), uint(0), uint(2), false)
+	window.Send(sel("setReleasedWhenClosed:"), false)
+	root := window.Send(sel("contentView"))
+	s := &surface{window: window, native: root, views: make([]*view, 2), animator: driver.NewAnimator(func(driver.Event) {})}
+	v := s.create(driver.KindInput, 1)
+	s.views[v.id] = v
+	if cfg.Content.Size == (driver.Size{}) {
+		cfg.Content = driver.Bounds{Size: driver.Size{Width: 300, Height: 120}}
+	}
+	root.Send(selAddSubview, v.native)
+	v.native.Send(selSetFrame, apple.Rect(0, 0, 360, 180))
+	v.configure(&cfg)
+	v.native.Send(sel("layoutSubtreeIfNeeded"))
+	events := &[]driver.Event{}
+	v.input.fs.Events = driver.EventMask(^uint64(0))
+	v.input.fs.Dispatch = func(ev driver.Event) { *events = append(*events, ev) }
+	return s, v, events, window
+}
+
+func inputEventCount(events []driver.Event, kind driver.EventKind) int {
+	n := 0
+	for _, ev := range events {
+		if ev.Kind == kind {
+			n++
+		}
+	}
+	return n
+}
+
+func checkInsertInputEvents(t *testing.T, events []driver.Event, wantText string, want driver.TextRange) {
+	t.Helper()
+	if got := inputEventCount(events, driver.EventChangeText); got != 1 {
+		t.Fatalf("event changes = %d, want 1; events = %+v", got, events)
+	}
+	for _, ev := range events {
+		if ev.Kind == driver.EventChangeText && ev.Text != wantText {
+			t.Fatalf("change text = %q, want %q", ev.Text, wantText)
+		}
+	}
+	if got := inputEventCount(events, driver.EventSelectionChange); got != 1 {
+		t.Fatalf("event selection changes = %d, want 1; events = %+v", got, events)
+	}
+	for _, ev := range events {
+		if ev.Kind == driver.EventSelectionChange && (ev.Index != want.Start || ev.Count != uint32(want.End)) {
+			t.Fatalf("selection = %d..%d, want %d..%d", ev.Index, ev.Count, want.Start, want.End)
+		}
+	}
+	if got := inputEventCount(events, driver.EventCaretMove); got != 1 {
+		t.Fatalf("event caret moves = %d, want 1; events = %+v", got, events)
+	}
+	for _, kind := range []driver.EventKind{driver.EventKeyPress, driver.EventPaste, driver.EventCompositionChange} {
+		if got := inputEventCount(events, kind); got != 0 {
+			t.Fatalf("event kind %v count = %d, want 0; events = %+v", kind, got, events)
+		}
+	}
+}
+
+func TestInputInsertTextReplacesSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		multiline bool
+		initial   string
+		selection driver.TextRange
+		insert    string
+		maxLength int
+		want      string
+		caret     int
+	}{
+		{"single-line", false, "Hello world", driver.TextRange{Start: 6, End: 11}, "Ada", 0, "Hello Ada", 9},
+		{"multiline", true, "ab", driver.TextRange{Start: 1, End: 1}, "x\ny", 0, "ax\nyb", 4},
+		{"single-line-breaks", false, "ab", driver.TextRange{Start: 1, End: 1}, "x\ny\r\nz\rw", 0, "ax y z wb", 8},
+		{"max-length", false, "", driver.TextRange{Start: 0, End: 0}, "a😀bc", 4, "a😀b", 4},
+		{"max-length-replacement", false, "abcd", driver.TextRange{Start: 1, End: 3}, "WXYZ", 4, "aWXd", 3},
+		{"emoji-selection", false, "a😀b", driver.TextRange{Start: 1, End: 3}, "😎", 0, "a😎b", 3},
+		{"emoji-caret", false, "a😀b", driver.TextRange{Start: 4, End: 4}, "X😎Y", 0, "a😀bX😎Y", 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			onMain(func() {
+				s, v, events, window := setupInsertInput(t, driver.InputConfig{Multiline: tc.multiline, MaxLength: tc.maxLength})
+				defer func() {
+					s.delete(v, false)
+					window.Send(selRelease)
+				}()
+				v.input.value(tc.initial, 0)
+				v.input.focus()
+				if !v.input.focused || !v.input.stillEditing() {
+					t.Fatalf("input did not take focus: focused=%v stillEditing=%v", v.input.focused, v.input.stillEditing())
+				}
+				v.input.setSelection(tc.selection)
+				*events = nil
+
+				s.apply(&driver.MountBatch{Root: v.id, Items: []driver.MountItem{{Kind: driver.ItemInsertText, ID: v.id, Value: tc.insert}}})
+
+				if got := v.input.text(); got != tc.want {
+					t.Fatalf("text = %q, want %q", got, tc.want)
+				}
+				wantSelection := driver.TextRange{Start: tc.caret, End: tc.caret}
+				if got, ok := v.input.selection(); !ok || got != wantSelection {
+					t.Fatalf("selection = %+v (ok=%v), want %+v", got, ok, wantSelection)
+				}
+				checkInsertInputEvents(t, *events, tc.want, wantSelection)
+			})
+		})
+	}
+}
+
+func TestInputInsertTextUndoesInOneStep(t *testing.T) {
+	for _, multiline := range []bool{false, true} {
+		t.Run(map[bool]string{false: "single-line", true: "multiline"}[multiline], func(t *testing.T) {
+			onMain(func() {
+				s, v, _, window := setupInsertInput(t, driver.InputConfig{Multiline: multiline})
+				defer func() {
+					s.delete(v, false)
+					window.Send(selRelease)
+				}()
+				v.input.value("Hello world", 0)
+				v.input.focus()
+				if !v.input.focused || !v.input.stillEditing() {
+					t.Fatalf("input did not take focus: focused=%v stillEditing=%v", v.input.focused, v.input.stillEditing())
+				}
+				v.input.setSelection(driver.TextRange{Start: 6, End: 11})
+				v.input.insertText("Ada")
+				if got := v.input.text(); got != "Hello Ada" {
+					t.Fatalf("after insert text = %q, want %q", got, "Hello Ada")
+				}
+				e := v.input.editor()
+				manager := e.Send(sel("undoManager"))
+				if manager == 0 {
+					t.Fatal("field editor has no undo manager")
+				}
+				if !objc.Send[bool](manager, sel("canUndo")) {
+					t.Fatal("insertText registered no native undo action")
+				}
+				manager.Send(sel("undo"))
+				if got := v.input.text(); got != "Hello world" {
+					t.Fatalf("after one undo text = %q, want %q", got, "Hello world")
+				}
+			})
+		})
+	}
+}
+
+func TestInputInsertTextEmptyAndBlocked(t *testing.T) {
+	t.Run("empty-deletes-selection", func(t *testing.T) {
+		onMain(func() {
+			s, v, events, window := setupInsertInput(t, driver.InputConfig{})
+			defer func() {
+				s.delete(v, false)
+				window.Send(selRelease)
+			}()
+			v.input.value("Hello world", 0)
+			v.input.focus()
+			v.input.setSelection(driver.TextRange{Start: 6, End: 11})
+			*events = nil
+
+			v.input.insertText("")
+
+			if got := v.input.text(); got != "Hello " {
+				t.Fatalf("text = %q, want %q", got, "Hello ")
+			}
+			wantSelection := driver.TextRange{Start: 6, End: 6}
+			if got, ok := v.input.selection(); !ok || got != wantSelection {
+				t.Fatalf("selection = %+v (ok=%v), want %+v", got, ok, wantSelection)
+			}
+			checkInsertInputEvents(t, *events, "Hello ", wantSelection)
+
+			*events = nil
+			v.input.insertText("")
+			if got := v.input.text(); got != "Hello " {
+				t.Fatalf("empty insert at caret changed text to %q", got)
+			}
+			if len(*events) != 0 {
+				t.Fatalf("empty insert at caret emitted events %+v", *events)
+			}
+		})
+	})
+
+	t.Run("same-text-collapses-selection", func(t *testing.T) {
+		onMain(func() {
+			s, v, events, window := setupInsertInput(t, driver.InputConfig{})
+			defer func() {
+				s.delete(v, false)
+				window.Send(selRelease)
+			}()
+			v.input.value("Hello world", 0)
+			v.input.focus()
+			v.input.setSelection(driver.TextRange{Start: 6, End: 11})
+			*events = nil
+
+			v.input.insertText("world")
+
+			if got := v.input.text(); got != "Hello world" {
+				t.Fatalf("text = %q, want unchanged %q", got, "Hello world")
+			}
+			if got, ok := v.input.selection(); !ok || got != (driver.TextRange{Start: 11, End: 11}) {
+				t.Fatalf("selection = %+v (ok=%v), want caret 11", got, ok)
+			}
+			if inputEventCount(*events, driver.EventChangeText) != 0 || inputEventCount(*events, driver.EventCaretMove) != 0 {
+				t.Fatalf("same-text insert emitted change or caret move: %+v", *events)
+			}
+			if inputEventCount(*events, driver.EventSelectionChange) != 1 {
+				t.Fatalf("same-text insert selection events = %d, want 1; events = %+v",
+					inputEventCount(*events, driver.EventSelectionChange), *events)
+			}
+			for _, kind := range []driver.EventKind{driver.EventKeyPress, driver.EventPaste, driver.EventCompositionChange} {
+				if got := inputEventCount(*events, kind); got != 0 {
+					t.Fatalf("same-text insert event kind %v count = %d, want 0", kind, got)
+				}
+			}
+		})
+	})
+
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, v *view, events *[]driver.Event)
+	}{
+		{"unfocused", func(t *testing.T, v *view, events *[]driver.Event) {
+			v.input.setSelection(driver.TextRange{Start: 0, End: 2})
+			*events = nil
+		}},
+		{"readonly", func(t *testing.T, v *view, events *[]driver.Event) {
+			v.input.focus()
+			v.input.setSelection(driver.TextRange{Start: 0, End: 2})
+			cfg := v.input.fs.Config
+			cfg.Readonly = true
+			v.configure(&cfg)
+			*events = nil
+		}},
+		{"disabled", func(t *testing.T, v *view, events *[]driver.Event) {
+			v.input.focus()
+			v.input.setSelection(driver.TextRange{Start: 0, End: 2})
+			cfg := v.input.fs.Config
+			cfg.Disabled = true
+			v.configure(&cfg)
+			*events = nil
+		}},
+		{"composing", func(t *testing.T, v *view, events *[]driver.Event) {
+			v.input.focus()
+			v.input.setSelection(driver.TextRange{Start: 0, End: 2})
+			e := v.input.editor()
+			e.Send(sel("setMarkedText:selectedRange:replacementRange:"), apple.NSString("ni"),
+				apple.NSRange{Location: 2}, apple.NSRange{Location: nsNotFound})
+			if !v.input.fs.Composing() {
+				t.Fatal("input did not enter composition")
+			}
+			*events = nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			onMain(func() {
+				s, v, events, window := setupInsertInput(t, driver.InputConfig{})
+				defer func() {
+					s.delete(v, false)
+					window.Send(selRelease)
+				}()
+				v.input.value("abc", 0)
+				tc.setup(t, v, events)
+				before := v.input.text()
+				beforeSelection, _ := v.input.selection()
+
+				v.input.insertText("X")
+
+				if got := v.input.text(); got != before {
+					t.Fatalf("text = %q, want unchanged %q", got, before)
+				}
+				if got, ok := v.input.selection(); beforeSelection != (driver.TextRange{}) && (!ok || got != beforeSelection) {
+					t.Fatalf("selection = %+v (ok=%v), want unchanged %+v", got, ok, beforeSelection)
+				}
+				if len(*events) != 0 {
+					t.Fatalf("blocked insert emitted events %+v", *events)
+				}
+			})
+		})
+	}
+}

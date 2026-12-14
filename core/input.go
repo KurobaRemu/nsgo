@@ -51,6 +51,20 @@ func (r *Ref) SetSelection(start, end int) {
 	r.t.changed = true
 }
 
+// InsertText replaces the selection of the element, a focused text field,
+// with text as an edit that is neither a key press nor a paste, leaving the
+// caret after it. An empty string deletes the selection, single-line fields
+// flatten line breaks, and MaxLength caps the result. An unfocused, readonly,
+// disabled or composing field ignores it. macOS, iOS and the web implement
+// it; other targets ignore it.
+func (r *Ref) InsertText(text string) {
+	if r.n == nil || r.n.deleted || r.n.input == nil {
+		return
+	}
+	r.t.commands = append(r.t.commands, driver.MountItem{Kind: driver.ItemInsertText, ID: r.n.id, Value: text})
+	r.t.changed = true
+}
+
 // OpenEditMenu opens the platform's touch edit menu on the element, a focused text input, anchored clear of bounds in the surface's points and offering actions (a bitmask of EditCut, EditCopy, EditPaste and EditSelectAll). On iOS and Android, choosing Cut, Copy or Select All runs Input.OnEditAction, and choosing Paste runs Input.OnPaste. Passing 0 closes any edit menu open on the input.
 func (r *Ref) OpenEditMenu(bounds Bounds, actions EditAction) {
 	if !r.placed() || r.n.input == nil {

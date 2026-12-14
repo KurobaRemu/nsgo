@@ -2819,6 +2819,8 @@ func encodeBatch(w *writer, b *driver.MountBatch, first, sendScrollTarget, sendC
 		case driver.ItemSelection:
 			w.u32(uint32(max(it.Selection.Start, 0)))
 			w.u32(uint32(max(it.Selection.End, 0)))
+		case driver.ItemInsertText:
+			// ItemInsertText is not implemented on this backend yet.
 		case driver.ItemEditMenu:
 			w.bounds(it.Frame)
 			w.u32(it.Count)

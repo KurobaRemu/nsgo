@@ -652,6 +652,8 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem, lb *driver.La
 		} else {
 			m.dirty = true
 		}
+	case driver.ItemInsertText:
+		// ItemInsertText is not implemented on this backend yet.
 	case driver.ItemScrollConfig:
 		v.horizontal = it.Scroll().Horizontal
 		v.scrollBehavior = it.Scroll().Behavior

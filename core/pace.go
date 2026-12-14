@@ -240,7 +240,7 @@ func (t *Tree) makeCommanded() {
 			if t.deferHidden(n) {
 				switch it.Kind {
 				case driver.ItemFocus, driver.ItemBlur, driver.ItemAccessibilityFocus,
-					driver.ItemEditMenu, driver.ItemPointerLock, driver.ItemStickyCells:
+					driver.ItemEditMenu, driver.ItemInsertText, driver.ItemPointerLock, driver.ItemStickyCells:
 					continue
 				case driver.ItemScrollTo:
 					if sc := n.scroll; sc != nil {

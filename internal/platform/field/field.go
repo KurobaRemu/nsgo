@@ -150,6 +150,29 @@ func (s *State) Insert(current string, replaced int, insert string) (kept string
 	return kept, ok, kept == insert
 }
 
+// PrepareInsert is what an app's InsertText command keeps and whether it
+// applies: it reports nothing and inserts nothing into a readonly or
+// disabled field or during a composition, makes line breaks spaces in a
+// single line, cuts to MaxLength without splitting a character, and is a
+// no-op for an empty insert at a collapsed caret. It reports no key press.
+func PrepareInsert(current string, replacedUTF16 int, text string, cfg driver.InputConfig, composing bool) (kept string, ok bool) {
+	if cfg.Readonly || cfg.Disabled || composing {
+		return "", false
+	}
+	kept = text
+	if !cfg.Multiline {
+		kept = SingleLine(kept)
+	}
+	if kept == "" && replacedUTF16 == 0 {
+		return "", false
+	}
+	kept, ok = driver.LimitEdit(current, replacedUTF16, kept, cfg.MaxLength)
+	if kept == "" && replacedUTF16 == 0 {
+		return "", false
+	}
+	return kept, ok
+}
+
 // Return decides what Return does: true when the backend lets the
 // control insert a line break, else it has reported the key and the
 // submit and returns whether to blur. lineBreak is a modifier held

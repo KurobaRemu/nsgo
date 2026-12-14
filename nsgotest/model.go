@@ -13,6 +13,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/field"
 )
 
 // View is the model of one native view, as the last batch left it.
@@ -619,6 +620,7 @@ var viewItemNames = map[driver.ItemKind]string{
 	driver.ItemNativeCommand:      "ItemNativeCommand",
 	driver.ItemZoomTo:             "ItemZoomTo",
 	driver.ItemSelection:          "ItemSelection",
+	driver.ItemInsertText:         "ItemInsertText",
 	driver.ItemEditMenu:           "ItemEditMenu",
 	driver.ItemScrollBy:           "ItemScrollBy",
 	driver.ItemStickyCells:        "ItemStickyCells",
@@ -811,6 +813,43 @@ func (a *App) apply(b *driver.MountBatch) {
 			n := driver.UTF16Len(v.Text)
 			r := it.Selection
 			v.Selection = driver.TextRange{Start: min(max(r.Start, 0), n), End: min(max(r.End, 0), n)}
+		case driver.ItemInsertText:
+			if a.target != nil || v.Kind != KindInput || !v.Focused {
+				break
+			}
+			left, right := v.selected()
+			cfg := driver.InputConfig{
+				Readonly:  v.Input.Readonly,
+				Disabled:  v.Input.Disabled,
+				Multiline: v.Input.Multiline,
+				MaxLength: v.Input.MaxLength,
+			}
+			kept, ok := field.PrepareInsert(v.Text, driver.UTF16Len(v.Text[left:right]), it.Value, cfg, v.Composing != "")
+			if !ok {
+				break
+			}
+			next := v.Text[:left] + kept + v.Text[right:]
+			caret := driver.UTF16Len(v.Text[:left] + kept)
+			collapsed := driver.TextRange{Start: caret, End: caret}
+			if next == v.Text {
+				v.Selection = collapsed
+				if v.Events.Has(driver.EventSelectionChange) {
+					a.post(driver.Event{Kind: driver.EventSelectionChange, ID: v.ID, Index: caret, Count: uint32(caret)})
+				}
+				break
+			}
+			a.edits[v.ID]++
+			v.Text = next
+			v.Selection = collapsed
+			a.syncInputContent(v)
+			a.post(driver.Event{Kind: driver.EventChangeText, ID: v.ID, Text: next, Count: a.edits[v.ID]})
+			if v.Events.Has(driver.EventSelectionChange) {
+				a.post(driver.Event{Kind: driver.EventSelectionChange, ID: v.ID, Index: caret, Count: uint32(caret)})
+			}
+			if v.Events.Has(driver.EventCaretMove) && !a.noCaretMoves {
+				at, size := v.caret()
+				a.post(driver.Event{Kind: driver.EventCaretMove, ID: v.ID, Point: at, Size: size})
+			}
 		case driver.ItemEditMenu:
 			if it.Count == 0 {
 				if a.EditMenu != nil && a.EditMenu.Input == v {

@@ -2232,6 +2232,10 @@ func (s *surface) mount(b *driver.MountBatch) {
 			if v.input != nil {
 				s.selectInput(v, it.Selection)
 			}
+		case driver.ItemInsertText:
+			if v.kind == driver.KindInput && v.input != nil {
+				s.insertTextInput(v, it.Value)
+			}
 		case driver.ItemEvents:
 			s.setEvents(v, it.Events)
 		case driver.ItemAccessibilityLabel:

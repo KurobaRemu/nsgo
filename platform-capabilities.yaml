@@ -331,6 +331,7 @@ domains:
       - ItemInput
       - ItemInputValue
       - ItemSelection
+      - ItemInsertText
       - ItemClearTextSelection
       - ItemInputSource
       - ItemEditMenu
@@ -338,8 +339,10 @@ domains:
     targets:
       macos:
         status: supported
+        notes: Full AppKit text layout, IME composition, selection, and controlled editing; ItemInsertText replaces a focused field's selection as one native undo step.
       ios:
         status: supported
+        notes: Full UIKit text layout, IME composition, selection, and controlled editing; ItemInsertText replaces a focused field's selection through UITextInput.
       tvos:
         status: partial
         notes: Supports CoreText layout and tvOS text entry via UIKit; desktop input source switching and dictionary lookup are unavailable.
@@ -350,16 +353,16 @@ domains:
         fallback: Unsupported text-service items are safe no-ops gated by Env.CanLookUp.
       android:
         status: supported
-        notes: Full native text layout, EditText/InputConnection IME composition, selection, and floating ActionMode edit menu; dictionary lookup, input source switching, and programmatic ItemClearTextSelection are unavailable.
+        notes: Full native text layout, EditText/InputConnection IME composition, selection, and floating ActionMode edit menu; dictionary lookup, input source switching, and programmatic ItemClearTextSelection are unavailable. ItemInsertText is deferred to #4599 and is a safe no-op.
       windows:
         status: supported
-        notes: Full DirectWrite text layout, IMM32/TSF IME composition, selection, and controlled editing; macOS dictionary lookup and mobile touch edit menu are unavailable and gated off.
+        notes: Full DirectWrite text layout, IMM32/TSF IME composition, selection, and controlled editing; macOS dictionary lookup and mobile touch edit menu are unavailable and gated off. ItemInsertText is deferred to #4599 and is a safe no-op.
       linux:
         status: supported
-        notes: Full Pango/Cairo text layout, GTK IMContext IME composition, and selection; macOS dictionary lookup and mobile touch edit menu are unavailable and gated off.
+        notes: Full Pango/Cairo text layout, GTK IMContext IME composition, and selection; macOS dictionary lookup and mobile touch edit menu are unavailable and gated off. ItemInsertText is deferred to #4599 and is a safe no-op.
       web:
         status: supported
-        notes: Full DOM/Canvas text measurement, browser IME composition, and selection; OS input source switching and dictionary lookup are unavailable and gated off.
+        notes: Full DOM/Canvas text measurement, browser IME composition, and selection; OS input source switching and dictionary lookup are unavailable and gated off. ItemInsertText uses document.execCommand on the focused field so the browser keeps a native undo step.
       tui:
         status: partial
         notes: Supports fixed-width cell text, wide East Asian glyphs, single/multiline editing, and bracketed paste; proportional fonts, bidirectional shaping, IME preedit overlays, and dictionary lookup are unavailable.

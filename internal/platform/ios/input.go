@@ -508,6 +508,52 @@ func (in *input) replaceRange(current, text string) bool {
 	return in.text() == text
 }
 
+// insertText replaces the selection with text through UITextInput as the
+// field's own edit, cut to MaxLength and without reporting a key press or
+// paste. Delegate changes during the replacement are ignored, and the
+// resulting text and selection are reported once afterwards.
+func (in *input) insertText(text string) {
+	if in == nil || !in.focused {
+		return
+	}
+	if in.fs.Config.Readonly || in.fs.Config.Disabled || in.fs.Composing() {
+		return
+	}
+	if in.field.Send(sel("markedTextRange")) != 0 {
+		return
+	}
+	selected, ok := in.selection()
+	if !ok {
+		return
+	}
+	replaced := max(selected.End-selected.Start, 0)
+	kept, ok := field.PrepareInsert(in.text(), replaced, text, in.fs.Config, in.fs.Composing())
+	if !ok {
+		return
+	}
+	f := in.field
+	begin := f.Send(sel("beginningOfDocument"))
+	from := f.Send(sel("positionFromPosition:offset:"), begin, selected.Start)
+	to := f.Send(sel("positionFromPosition:offset:"), begin, selected.End)
+	if from == 0 || to == 0 {
+		return
+	}
+	r := f.Send(sel("textRangeFromPosition:toPosition:"), from, to)
+	if r == 0 {
+		return
+	}
+	in.applying = true
+	in.clipping = true
+	f.Send(sel("replaceRange:withText:"), r, apple.NSString(kept))
+	in.clipping = false
+	in.applying = false
+	if in.text() != in.fs.Known() {
+		in.changed()
+	} else if current, ok := in.selection(); ok && current != in.fs.Selection() {
+		in.selectionMoved()
+	}
+}
+
 // programmatic makes change, NSGo's change to a focused editor's text (when text) and selection, between the input delegate's will and did calls, as UITextInput asks of changes from outside the text input system, so the keyboard rereads the text around the caret and drops what it offered for the old text. A keyboard that counts the characters of the word it is completing may still delete that many on its next key: on an iPhone, Qwen's English mode turned "@re" accepted as "README.md" into "README.c" with a following "c", as it does after a tap that moves the caret in Apple's own text fields, and only hiding and showing the keyboard resets it.
 func (in *input) programmatic(text bool, change func()) {
 	d := in.field.Send(sel("inputDelegate"))

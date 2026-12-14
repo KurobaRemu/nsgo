@@ -157,6 +157,15 @@ const (
 	// ItemSelection selects Selection in text field ID, after the batch's
 	// value; the platform clamps it to the text.
 	ItemSelection
+	// ItemInsertText replaces the selection of focused text field ID with
+	// Value, or inserts at its caret, after the batch's value and
+	// selection, as the field's own edit. An empty Value deletes a
+	// selection and does nothing at a collapsed caret; single-line fields
+	// flatten line breaks, and MaxLength caps the result. It ignores a
+	// field that is not focused, readonly, disabled or composing, reports
+	// the change and leaves the caret after the text, and is neither a key
+	// press nor a paste.
+	ItemInsertText
 	// ItemScrollBy moves scroll view ID's offset by Point without
 	// clamping it, carrying a drag or glide in flight along, so the
 	// visible content stays in place as rows above it change size.

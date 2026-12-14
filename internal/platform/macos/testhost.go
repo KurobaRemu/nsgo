@@ -139,7 +139,7 @@ func offscreenRefusal(it *driver.MountItem) string {
 		driver.ItemScrollTo, driver.ItemCanvas, driver.ItemKeymap, driver.ItemTitle, driver.ItemAnimation,
 		driver.ItemZoomTo, driver.ItemImageInfo, driver.ItemSelection, driver.ItemScrollBy, driver.ItemStickyCells,
 		driver.ItemAccessibilityLabel, driver.ItemOverflow, driver.ItemAppearance, driver.ItemDirection,
-		driver.ItemKeepImage, driver.ItemReleaseImage, driver.ItemReleaseOffscreen, driver.ItemClearTextSelection,
+		driver.ItemKeepImage, driver.ItemReleaseImage, driver.ItemReleaseOffscreen, driver.ItemInsertText, driver.ItemClearTextSelection,
 		driver.ItemStatusBar:
 		return ""
 	}

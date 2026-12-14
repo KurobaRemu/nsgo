@@ -52,7 +52,7 @@ ui.Field{DefaultValue: "Untitled", Style: core.Style{FontSize: 24, FontWeight: u
 
 ## Focus and events
 
-`Ref` focuses and blurs the field. `OnFocus`, `OnBlur`, `OnKeyPress`, `OnPaste` and `OnSelectionChange` follow what the user does.
+`Ref` focuses and blurs the field. `OnFocus`, `OnBlur`, `OnKeyPress`, `OnPaste` and `OnSelectionChange` follow what the user does. `Ref.SetSelection(start, end)` selects UTF-16 offsets, and `Ref.InsertText` replaces a focused field's selection as a native undoable edit without firing `OnKeyPress`, `OnPaste` or `OnCompositionChange`. An empty string deletes the selection, single-line fields flatten line breaks, and `MaxLength` caps the result. `Ref.InsertText` is available on macOS, iOS and the web; unsupported targets ignore it.
 
 ```go
 email := &core.Ref{}

@@ -430,3 +430,17 @@ func TestInputCompositionBoxFollowsSignal(t *testing.T) {
 		t.Fatalf("cleared CompositionBox = %+v (ok=%v), want zero", got, ok)
 	}
 }
+
+func TestRefInsertText(t *testing.T) {
+	ref := &Ref{}
+	h := newHost(t, Size{Width: 200, Height: 100}, func(*Scope) Node {
+		return Input{TestID: "in", Ref: ref}
+	})
+	h.commit()
+	in := h.find("in")
+	ref.InsertText("Ada")
+	b := h.commit()
+	if b == nil || len(b.Items) != 1 || b.Items[0].Kind != driver.ItemInsertText || b.Items[0].ID != in.id || b.Items[0].Value != "Ada" {
+		t.Fatalf("items = %+v, want one ItemInsertText for %d with Ada", b, in.id)
+	}
+}

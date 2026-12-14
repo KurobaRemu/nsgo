@@ -622,6 +622,8 @@ func (s *surface) apply(b *driver.MountBatch) {
 				s.relayoutField(v)
 				s.sendInput(v)
 			}
+		case driver.ItemInsertText:
+			// ItemInsertText is not implemented on this backend yet.
 		case driver.ItemFocus:
 			if v.field != nil && fieldCanFocus(v.field.Config) {
 				s.w.op(opFocus, v.hostID)

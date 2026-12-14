@@ -191,6 +191,37 @@ func (s *surface) selectInput(v *view, r driver.TextRange) {
 	v.inner.Call("setSelectionRange", start, end)
 }
 
+// insertTextInput is ItemInsertText. It edits only focused, editable,
+// non-composing fields through the browser's editing command, so native
+// undo records the replacement and no key or paste event is reported.
+func (s *surface) insertTextInput(v *view, text string) {
+	in := v.input
+	if in == nil || v.inner.IsUndefined() || v.inner.IsNull() {
+		return
+	}
+	el := v.inner
+	if !el.Equal(s.doc.Get("activeElement")) || in.fs.Config.Readonly || in.fs.Config.Disabled || in.fs.Composing() {
+		return
+	}
+	start, end := el.Get("selectionStart"), el.Get("selectionEnd")
+	if start.IsNull() || end.IsNull() {
+		return
+	}
+	selection := driver.TextRange{Start: start.Int(), End: end.Int()}
+	replaced := max(selection.End-selection.Start, 0)
+	kept, ok := field.PrepareInsert(el.Get("value").String(), replaced, text, in.fs.Config, in.fs.Composing())
+	if !ok {
+		return
+	}
+	if kept == "" {
+		s.doc.Call("execCommand", "delete", false)
+	} else {
+		s.doc.Call("execCommand", "insertText", false, kept)
+	}
+	in.fs.Edited(el.Get("value").String())
+	s.fieldSelection(v)
+}
+
 // fieldBox returns the box the field element fills: the padding box for a
 // multiline textarea so its scroll bar runs along the edges and its text
 // scrolls under the padding, or the content box for a single-line input.

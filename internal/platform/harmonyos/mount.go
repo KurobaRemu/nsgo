@@ -773,6 +773,8 @@ func (m *mounter) item(b *driver.MountBatch, it *driver.MountItem) {
 		// ArkUI draws selectable text itself; no selection to clear here yet.
 	case driver.ItemSelection:
 		m.o.op("sel", it.ID).num(float64(it.Selection.Start)).num(float64(it.Selection.End))
+	case driver.ItemInsertText:
+		// ItemInsertText is not implemented on this backend yet.
 	case driver.ItemFocus:
 		if v := m.views[it.ID]; v != nil && v.disabled {
 			break

@@ -46,6 +46,7 @@ var itemKindNames = map[ItemKind]string{
 	ItemZoomTo:                  "ItemZoomTo",
 	ItemImageInfo:               "ItemImageInfo",
 	ItemSelection:               "ItemSelection",
+	ItemInsertText:              "ItemInsertText",
 	ItemScrollBy:                "ItemScrollBy",
 	ItemStickyCells:             "ItemStickyCells",
 	ItemAccessibilityLabel:      "ItemAccessibilityLabel",

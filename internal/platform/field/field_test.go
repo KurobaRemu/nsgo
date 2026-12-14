@@ -146,3 +146,41 @@ func TestReplaced(t *testing.T) {
 		}
 	}
 }
+
+func TestPrepareInsert(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		current   string
+		replaced  int
+		text      string
+		cfg       driver.InputConfig
+		composing bool
+		want      string
+		ok        bool
+	}{
+		{"readonly", "abc", 1, "x", driver.InputConfig{Readonly: true}, false, "", false},
+		{"disabled", "abc", 2, "x", driver.InputConfig{Disabled: true}, false, "", false},
+		{"composing", "abc", 0, "x", driver.InputConfig{}, true, "", false},
+		{"readonly deletion", "abc", 3, "", driver.InputConfig{Readonly: true}, false, "", false},
+		{"composing deletion", "abc", 3, "", driver.InputConfig{}, true, "", false},
+		{"empty at collapsed caret", "abc", 0, "", driver.InputConfig{}, false, "", false},
+		{"empty deletes selection", "abc", 2, "", driver.InputConfig{}, false, "", true},
+		{"single line newlines", "ab", 0, "x\ny\r\nz\rw", driver.InputConfig{}, false, "x y z w", true},
+		{"single line line break becomes space", "ab", 0, "\n", driver.InputConfig{}, false, " ", true},
+		{"multiline keeps newlines", "ab", 0, "x\ny\r\nz", driver.InputConfig{Multiline: true}, false, "x\ny\r\nz", true},
+		{"max length truncates", "", 0, "a😀bc", driver.InputConfig{MaxLength: 4}, false, "a😀b", true},
+		{"max length keeps surrogate pair whole", "", 0, "a😀b", driver.InputConfig{MaxLength: 2}, false, "a", true},
+		{"max length keeps exact surrogate pair", "", 0, "😀", driver.InputConfig{MaxLength: 2}, false, "😀", true},
+		{"max length refuses oversized surrogate pair", "", 0, "😀", driver.InputConfig{MaxLength: 1}, false, "", false},
+		{"max length replacement frees room", "abcd", 2, "xyz", driver.InputConfig{MaxLength: 4}, false, "xy", true},
+		{"max length full at caret", "abc", 0, "x", driver.InputConfig{MaxLength: 3}, false, "", false},
+		{"max length deletes selection", "abc", 3, "", driver.InputConfig{MaxLength: 3}, false, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kept, ok := PrepareInsert(tc.current, tc.replaced, tc.text, tc.cfg, tc.composing)
+			if kept != tc.want || ok != tc.ok {
+				t.Fatalf("PrepareInsert(%q, %d, %q, %+v, %v) = %q, %v; want %q, %v", tc.current, tc.replaced, tc.text, tc.cfg, tc.composing, kept, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}

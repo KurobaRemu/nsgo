@@ -74,6 +74,8 @@ var (
 	selFirstRectForRange   = sel("firstRectForCharacterRange:actualRange:")
 	selDoCommand           = sel("textView:doCommandBySelector:")
 	selControlCommand      = sel("control:textView:doCommandBySelector:")
+	selBreakUndoCoalescing = sel("breakUndoCoalescing")
+	selInsertTextRange     = sel("insertText:replacementRange:")
 	selInsertNewline       = sel("insertNewline:")
 	selInsertNLIgnore      = sel("insertNewlineIgnoringFieldEditor:")
 	selInsertLineBreak     = sel("insertLineBreak:")
@@ -519,6 +521,47 @@ func (in *input) replaceText(text string) {
 	in.updatePlaceholder()
 	if r, ok := in.selection(); ok {
 		in.fs.SetSelection(r)
+	}
+}
+
+// insertText replaces the selection with text as the field's own edit, cut
+// to MaxLength and isolated as one native undo step, without reporting a
+// key press or paste. Delegate changes during the edit are ignored, and the
+// resulting text and selection are reported once afterwards.
+func (in *input) insertText(text string) {
+	if in == nil || !in.focused {
+		return
+	}
+	e := in.editor()
+	if e == 0 || !in.stillEditing() {
+		return
+	}
+	if in.fs.Config.Readonly || in.fs.Config.Disabled || in.fs.Composing() {
+		return
+	}
+	if _, composing := in.markedText(); composing {
+		return
+	}
+	sel, ok := in.selection()
+	if !ok {
+		return
+	}
+	replaced := max(sel.End-sel.Start, 0)
+	kept, ok := field.PrepareInsert(in.text(), replaced, text, in.fs.Config, in.fs.Composing())
+	if !ok {
+		return
+	}
+	in.applying = true
+	in.clipping = true
+	e.Send(selBreakUndoCoalescing)
+	e.Send(selInsertTextRange, apple.NSString(kept), apple.NSRange{Location: uint(sel.Start), Length: uint(replaced)})
+	e.Send(selBreakUndoCoalescing)
+	in.clipping = false
+	in.applying = false
+	if in.text() != in.fs.Known() {
+		in.changed()
+	} else if r, ok := in.selection(); ok && r != in.fs.Selection() {
+		in.selectionChanged()
 	}
 }
 
