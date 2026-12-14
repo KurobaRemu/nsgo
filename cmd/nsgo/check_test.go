@@ -451,7 +451,7 @@ func TestCheckTargetSkipsTheHostVet(t *testing.T) {
 	}
 }
 
-// fakeGo puts a go command first on PATH that answers go env with nothing and records each go vet's arguments in the returned log, and how many vets ran at its start in the returned counts, each vet taking a while.
+// fakeGo puts a go command first on PATH that answers go env -json with {} and records each go vet's arguments in the returned log, and how many vets ran at its start in the returned counts, each vet taking a while.
 func fakeGo(t *testing.T) (log, counts string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -461,6 +461,10 @@ func fakeGo(t *testing.T) (log, counts string) {
 	log, counts = filepath.Join(dir, "vet.log"), filepath.Join(dir, "counts.log")
 	running := filepath.Join(dir, "running")
 	script := `#!/bin/sh
+if [ "$1" = env ] && [ "$2" = -json ]; then
+	echo '{}'
+	exit 0
+fi
 [ "$1" = vet ] || exit 0
 echo "$*" >> '` + log + `'
 mkdir -p '` + running + `'
@@ -473,6 +477,7 @@ rm '` + running + `'/$$
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GOENV", filepath.Join(dir, "goenv"))
 	return log, counts
 }
 
