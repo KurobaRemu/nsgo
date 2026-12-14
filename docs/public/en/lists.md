@@ -58,6 +58,7 @@ Rows are recycled: read `r.Index()` inside functions such as `ContentFunc`, not 
 - `StickyHeaderIndices` pins rows, such as section headers.
 - `OnLoadMore` runs near the end, for loading the next page.
 - `Alignment: core.ListAlignEnd` starts at the end and follows new rows, as a chat does.
+- `AnimateFollowEnd` animates large follow-end jumps (at least a quarter of the viewport) on non-inverted lists while keeping small increments immediate, retargeting mid-flight growth, cancelling on drag, and falling back to immediate following under reduced motion.
 - `Ref.ScrollToIndex` scrolls to a row.
 - `RowType` pools spare cells by a comparable row kind (read inside `Row` via `r.Type()`), so lists with mixed row shapes recycle each kind without `Dynamic` rebuilding native views.
 - `MaxCells` bounds the spare cells kept for reuse, disposing the oldest ones first to free decoded images and other resources (`0` keeps all).

@@ -72,6 +72,13 @@ type List struct {
 	// that is not inverted while it is within AutoscrollToBottomThreshold
 	// of it, as content grows or the viewport shrinks.
 	MaintainVisibleContentPosition *VisibleContentPosition
+	// AnimateFollowEnd, when true, animates large jumps (at least a quarter
+	// of the viewport) when a non-inverted list follows its end through
+	// MaintainVisibleContentPosition or ListAlignEnd. Smaller increments
+	// follow immediately, growth arriving mid-animation updates the target,
+	// dragging away cancels the motion, and Env.ReduceMotion keeps
+	// following immediate.
+	AnimateFollowEnd bool
 	// Gap separates rows, ColumnGap columns; the style's padding is the
 	// content's.
 	Gap       Points
@@ -411,6 +418,7 @@ func (t *Tree) mountList(cx *Scope, parent *node, l List) {
 			// At the end within a pixel's rounding, it follows.
 			st.followEnd = max(st.followEnd, pinSlack)
 		}
+		st.animateFollowEnd = l.AnimateFollowEnd && !st.inverted && st.followEnd >= 0
 	}
 
 	var v *node
@@ -784,13 +792,17 @@ func (t *Tree) updateList(v *node) bool {
 	}
 	cross := ln.cross(v.frame.Size) - ln.cross(Size{Width: b.Left + b.Right, Height: b.Top + b.Bottom})
 	anchor += st.takeSpliceAnchor()
-	anchor += st.anchorEnd()
+	beforeAnchor := anchor
+	reduceMotion := t.root.Env().reduce.GetUntracked()
+	endBy, endTo, endAnim := st.anchorEndStep(t.commits, beforeAnchor, !reduceMotion)
+	anchor += endBy
 	var retarget *Points
 	by, to, re := st.followPin(anchor)
 	anchor += by
 	if re {
 		// The new target is in the sizes just measured, so the anchoring scroll is already in it: sent too, it would move the target by as much, since a scroll by joins a scroll to sent in the same batch (emitScrollBy).
 		retarget, anchor = &to, 0
+		endAnim = false
 	}
 
 	// Scroll commands, now that sizes are known: the window follows a
@@ -807,6 +819,7 @@ func (t *Tree) updateList(v *node) bool {
 			}
 		}
 		st.pin = nil
+		st.cancelFollowAnim()
 		st.spliceRow = 0
 		// Where the app scrolled the list may be near its start.
 		st.moved = true
@@ -816,7 +829,10 @@ func (t *Tree) updateList(v *node) bool {
 			st.pin = &p
 		}
 		// The jump sets the offset outright: the anchoring scroll this update's changes asked for is already in it.
-		retarget, anchor = nil, 0
+		retarget, endAnim, anchor = nil, false, 0
+		if !st.parent {
+			v.scroll.to = nil
+		}
 		if !cmd.animated {
 			st.jump(offset)
 		}
@@ -831,11 +847,19 @@ func (t *Tree) updateList(v *node) bool {
 		changed = true
 	}
 	if retarget != nil {
+		st.cancelFollowAnim()
 		if st.parent {
 			outerTo = &driver.MountItem{Kind: driver.ItemScrollTo, ID: outer.view.id, Point: ln.along(outer.start + *retarget), Animated: true}
 		} else {
+			v.scroll.to = nil
 			t.scrollTo(v, ln.along(*retarget), true)
 		}
+	}
+	if endAnim && !st.parent {
+		v.scroll.to = &driver.MountItem{Kind: driver.ItemScrollTo, ID: v.id, Point: ln.along(endTo), Animated: true}
+		t.mark(v)
+	} else if !st.parent && !st.followAnim && v.scroll.to != nil {
+		v.scroll.to = nil
 	}
 
 	// An offset past the content, after rows went, is where the platform

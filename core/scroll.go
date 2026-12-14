@@ -225,6 +225,9 @@ func (t *Tree) dispatchScroll(n *node, ev driver.Event) {
 	}
 	switch ev.Kind {
 	case driver.EventScrollDragStart:
+		if ln := n.list; ln != nil && !ln.st.parent {
+			ln.st.cancelFollowAnim()
+		}
 		call(sc.on.onDragStart)
 	case driver.EventScrollDragEnd:
 		call(sc.on.onDragEnd)
@@ -233,6 +236,9 @@ func (t *Tree) dispatchScroll(n *node, ev driver.Event) {
 	case driver.EventMomentumEnd:
 		call(sc.on.onMomentumEnd)
 	case driver.EventScrollEnd:
+		if ln := n.list; ln != nil && !ln.st.parent && sc.settled() {
+			ln.st.endFollowAnim()
+		}
 		call(sc.on.onScrollEnd)
 	case driver.EventVirtualScroll:
 		if fn := sc.on.onVirtualScroll; fn != nil {

@@ -4210,6 +4210,9 @@ func (n *node) events() driver.EventMask {
 	if n.scroll != nil {
 		m |= n.scroll.events()
 	}
+	if n.list != nil && n.list.st.animateFollowEnd {
+		m |= maskOf(driver.EventScrollDragStart, driver.EventScrollEnd)
+	}
 	return m
 }
 

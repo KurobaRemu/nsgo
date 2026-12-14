@@ -36,11 +36,28 @@ type listState struct {
 	endAligned bool
 	// followEnd is AutoscrollToBottomThreshold, or negative when the
 	// list does not follow its end.
-	followEnd    Points
-	sticky       []int // sorted
-	stickyOffset Points
-	stickyNode   uint32 // the animated node stickyOffset follows, if any
-	viewability  ViewabilityConfig
+	followEnd Points
+	// animateFollowEnd animates large follow-end jumps (>= viewport/4)
+	// on non-inverted lists.
+	animateFollowEnd bool
+	// followAnim is active while an animated follow-end jump is in flight;
+	// followTarget is the last destination sent, and followProgress is the
+	// furthest offset reached so moving backwards cancels the motion.
+	followAnim     bool
+	followTarget   Points
+	followProgress Points
+	// followCommit accumulates a single commit's follow-end growth across
+	// updateList passes so an appended row whose estimate is below the
+	// threshold but measures at or above it animates as one jump.
+	followCommit       int
+	followCommitStart  Points
+	followCommitOffset Points
+	followCommitBy     Points
+	followCommitActive bool
+	sticky             []int // sorted
+	stickyOffset       Points
+	stickyNode         uint32 // the animated node stickyOffset follows, if any
+	viewability        ViewabilityConfig
 	// offset is the main-axis scroll offset in content coordinates;
 	// viewport the viewport's length.
 	offset, viewport Points
@@ -527,24 +544,94 @@ func (s *listState) measureBatch(items []measuredItem, extras [3]Points, hasExtr
 // content, starting at the end, and keeps a list that follows its end at
 // it while within the threshold. It returns how far to scroll.
 func (s *listState) anchorEnd() Points {
+	by, _, _ := s.anchorEndStep(0, 0, false)
+	return by
+}
+
+// anchorEndStep updates end anchoring for commit, given beforeAnchor already
+// applied to s.offset by pre-viewport measurements and splices in this pass.
+// When allowAnimate is true and animateFollowEnd is enabled on a non-inverted
+// list without an active pin, a single commit moving the end forward by at
+// least a quarter of the viewport returns an animated destination to instead
+// of snapping immediately, and further growth while animating retargets it.
+func (s *listState) anchorEndStep(commit int, beforeAnchor Points, allowAnimate bool) (by, to Points, animated bool) {
 	if s.viewport <= 0 {
-		return 0
+		return 0, 0, false
 	}
 	end := max(s.contentLen()-s.viewport, 0)
 	if !s.inverted {
 		if s.followEnd < 0 {
-			return 0
+			return 0, 0, false
 		}
 		was := s.anchoredEnd
 		s.anchoredEnd = end
+		if isNaN(was) {
+			s.followCommit = commit
+			s.followCommitActive = false
+			s.followCommitBy = 0
+			return 0, 0, false
+		}
+		if beforeAnchor != 0 {
+			was += beforeAnchor
+			if s.followAnim {
+				s.followTarget += beforeAnchor
+				s.followProgress += beforeAnchor
+			}
+			if s.followCommit == commit && s.followCommitActive {
+				s.followCommitStart += beforeAnchor
+				s.followCommitOffset += beforeAnchor
+			}
+		}
+		if s.pin != nil {
+			s.cancelFollowAnim()
+			return 0, 0, false
+		}
+		canAnimate := allowAnimate && s.animateFollowEnd
+		if s.followAnim {
+			if !canAnimate || end <= s.offset {
+				s.followAnim = false
+				d := end - s.offset
+				s.offset = end
+				return d, 0, false
+			}
+			if end != s.followTarget || beforeAnchor != 0 {
+				s.followTarget = end
+				return 0, end, true
+			}
+			return 0, 0, false
+		}
+		if commit == 0 || s.followCommit != commit {
+			s.followCommit = commit
+			s.followCommitBy = 0
+			s.followCommitStart = was
+			s.followCommitOffset = s.offset
+			s.followCommitActive = was-s.offset <= s.followEnd
+		}
+		if !s.followCommitActive {
+			return 0, 0, false
+		}
+		endDelta := end - s.followCommitStart
+		if endDelta == 0 {
+			return 0, 0, false
+		}
+		if canAnimate && endDelta >= s.viewport/4 && end > s.followCommitOffset {
+			undo := -s.followCommitBy
+			s.offset = s.followCommitOffset
+			s.followCommitBy = 0
+			s.followAnim = true
+			s.followTarget = end
+			s.followProgress = s.offset
+			return undo, end, true
+		}
 		// At the end, it stays there as the content grows or shrinks:
 		// scroll views keep an offset past content that shrank.
-		if isNaN(was) || end == was || was-s.offset > s.followEnd {
-			return 0
-		}
 		d := end - s.offset
+		if d == 0 {
+			return 0, 0, false
+		}
 		s.offset = end
-		return d
+		s.followCommitBy += d
+		return d, 0, false
 	}
 	var d Points
 	if isNaN(s.anchoredEnd) {
@@ -554,13 +641,25 @@ func (s *listState) anchorEnd() Points {
 	}
 	s.anchoredEnd = end
 	s.offset += d
-	return d
+	return d, 0, false
+}
+
+func (s *listState) cancelFollowAnim() {
+	s.followAnim = false
+	s.followCommit = 0
+	s.followCommitActive = false
+	s.followCommitBy = 0
+}
+
+func (s *listState) endFollowAnim() {
+	s.followAnim = false
 }
 
 // jump moves the list to offset ahead of the platform: the window
 // follows it at once, and inverted lists anchor to it.
 func (s *listState) jump(offset Points) {
 	s.spliceRow = 0
+	s.cancelFollowAnim()
 	s.offset = offset
 	if s.inverted {
 		s.anchoredEnd = max(s.contentLen()-s.viewport, 0)
@@ -630,6 +729,16 @@ func (s *listState) movedTo(at Points, settled bool) {
 		s.spliceRow = 0
 	}
 	s.offset = at
+	if s.followAnim {
+		switch {
+		case at < s.followProgress-pinSlack:
+			s.followAnim = false
+		case settled && abs32(at-s.followTarget) <= pinSlack:
+			s.followAnim = false
+		case at > s.followProgress:
+			s.followProgress = at
+		}
+	}
 	p := s.pin
 	if p == nil || !settled {
 		return
