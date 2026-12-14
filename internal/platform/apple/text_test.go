@@ -382,6 +382,193 @@ func TestLayoutsHitTestTheirCharacters(t *testing.T) {
 	}
 }
 
+func caretLayoutFor(t *testing.T, text string, style driver.TextStyle) (*Layout, driver.CaretLayout) {
+	t.Helper()
+	prepared := TextEngine{}.Prepare(&driver.AttributedText{Text: text, Style: style})
+	t.Cleanup(prepared.Release)
+	layout := prepared.Layout(prepared.Measure(driver.Auto)).(*Layout)
+	t.Cleanup(layout.Release)
+	return layout, layout.caretLines()
+}
+
+func TestBreaksAtUnicodeLineBreaksAndBounds(t *testing.T) {
+	style := driver.TextStyle{Font: driver.Font{Size: 20}, Color: driver.RGB(0)}
+	tests := []struct {
+		name     string
+		text     string
+		breaks   []int
+		notBreak []int
+	}{
+		{name: "lf", text: "abc\ndef", breaks: []int{3}, notBreak: []int{0, 1, 2, 4, 5, 6}},
+		{name: "crlf", text: "abc\r\ndef", breaks: []int{3, 4}, notBreak: []int{0, 1, 2, 5, 6, 7}},
+		{name: "next line", text: "abc\u0085def", breaks: []int{3}, notBreak: []int{4}},
+		{name: "vertical tab", text: "abc\vdef", breaks: []int{3}, notBreak: []int{4}},
+		{name: "form feed", text: "abc\fdef", breaks: []int{3}, notBreak: []int{4}},
+		{name: "line separator", text: "abc\u2028def", breaks: []int{3}, notBreak: []int{4}},
+		{name: "paragraph separator", text: "abc\u2029def", breaks: []int{3}, notBreak: []int{4}},
+		{name: "multibyte prefix", text: "a😀\u2028def", breaks: []int{3}, notBreak: []int{0, 1, 2, 4, 5, 6}},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			prepared := TextEngine{}.Prepare(&driver.AttributedText{Text: testCase.text, Style: style})
+			t.Cleanup(prepared.Release)
+			layout := prepared.Layout(prepared.Measure(driver.Auto)).(*Layout)
+			t.Cleanup(layout.Release)
+			units := len(utf16.Encode([]rune(testCase.text)))
+			if got := layout.utf16Units(); got != units {
+				t.Fatalf("utf16Units() = %d, want %d", got, units)
+			}
+			for _, offset := range testCase.breaks {
+				if !layout.breaksAt(offset) {
+					t.Errorf("breaksAt(%d) = false, want true", offset)
+				}
+			}
+			notBreak := append(slices.Clone(testCase.notBreak), -1, units, units+1)
+			for _, offset := range notBreak {
+				if layout.breaksAt(offset) {
+					t.Errorf("breaksAt(%d) = true, want false", offset)
+				}
+			}
+		})
+	}
+	t.Run("empty", func(t *testing.T) {
+		prepared := TextEngine{}.Prepare(&driver.AttributedText{Style: style})
+		t.Cleanup(prepared.Release)
+		layout := prepared.Layout(driver.Size{}).(*Layout)
+		t.Cleanup(layout.Release)
+		for _, offset := range []int{-1, 0, 1} {
+			if layout.breaksAt(offset) {
+				t.Errorf("breaksAt(%d) = true on an empty layout, want false", offset)
+			}
+		}
+	})
+}
+
+func TestCaretLinesStripUnicodeLineBreaks(t *testing.T) {
+	style := driver.TextStyle{Font: driver.Font{Size: 20}, Color: driver.RGB(0), Align: driver.TextAlignStart}
+	referenceLayout, referenceLines := caretLayoutFor(t, "abc\ndef", style)
+	if len(referenceLines) != 2 {
+		t.Fatalf("LF reference has %d lines, want 2", len(referenceLines))
+	}
+	tests := []struct {
+		name string
+		text string
+	}{
+		{name: "line separator", text: "abc\u2028def"},
+		{name: "paragraph separator", text: "abc\u2029def"},
+		{name: "next line", text: "abc\u0085def"},
+		{name: "vertical tab", text: "abc\vdef"},
+		{name: "form feed", text: "abc\fdef"},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			layout, lines := caretLayoutFor(t, testCase.text, style)
+			if len(lines) != 2 {
+				t.Fatalf("layout has %d lines, want 2", len(lines))
+			}
+			if len(lines[0].Clusters) != 3 {
+				t.Errorf("line 0 clusters = %+v, want only the three characters before the break", lines[0].Clusters)
+			}
+			for clusterIndex, cluster := range lines[0].Clusters {
+				if cluster.Start != clusterIndex || cluster.End != clusterIndex+1 {
+					t.Errorf("line 0 cluster %d = %+v, want offsets %d..%d",
+						clusterIndex, cluster, clusterIndex, clusterIndex+1)
+				}
+			}
+			pastLineZero := driver.Point{
+				X: lines[0].Box.Origin.X + lines[0].Box.Size.Width + 50,
+				Y: lines[0].Box.Origin.Y + lines[0].Box.Size.Height/2,
+			}
+			if caret := layout.HitTest(pastLineZero); caret.Offset != 3 {
+				t.Errorf("hit test past line 0 = %+v, want offset 3 before the break", caret)
+			}
+			for offset := range 8 {
+				gotRect, gotOK := layout.CaretRect(driver.Caret{Offset: offset})
+				wantRect, wantOK := referenceLayout.CaretRect(driver.Caret{Offset: offset})
+				if gotOK != wantOK || gotRect != wantRect {
+					t.Errorf("caret rect at %d = %+v, %v; want LF reference %+v, %v",
+						offset, gotRect, gotOK, wantRect, wantOK)
+				}
+			}
+			points := []driver.Point{
+				{X: lines[0].Box.Origin.X - 10, Y: lines[0].Box.Origin.Y + lines[0].Box.Size.Height/2},
+				{X: lines[0].Box.Origin.X + lines[0].Box.Size.Width/2, Y: lines[0].Box.Origin.Y + lines[0].Box.Size.Height/2},
+				pastLineZero,
+				{X: lines[1].Box.Origin.X - 10, Y: lines[1].Box.Origin.Y + lines[1].Box.Size.Height/2},
+				{X: lines[1].Box.Origin.X + lines[1].Box.Size.Width/2, Y: lines[1].Box.Origin.Y + lines[1].Box.Size.Height/2},
+				{X: lines[1].Box.Origin.X + lines[1].Box.Size.Width + 50, Y: lines[1].Box.Origin.Y + lines[1].Box.Size.Height/2},
+			}
+			for _, point := range points {
+				got := layout.HitTest(point)
+				want := referenceLayout.HitTest(point)
+				if got != want {
+					t.Errorf("hit test at %+v = %+v, want LF reference %+v", point, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestCaretLinesPreserveLFAndCRLF(t *testing.T) {
+	style := driver.TextStyle{Font: driver.Font{Size: 20}, Color: driver.RGB(0), Align: driver.TextAlignStart}
+	tests := []struct {
+		name         string
+		text         string
+		lineZeroEnd  int
+		lineOneStart int
+		textEnd      int
+	}{
+		{name: "lf", text: "abc\ndef", lineZeroEnd: 4, lineOneStart: 4, textEnd: 7},
+		{name: "crlf", text: "abc\r\ndef", lineZeroEnd: 5, lineOneStart: 5, textEnd: 8},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			layout, lines := caretLayoutFor(t, testCase.text, style)
+			if len(lines) != 2 {
+				t.Fatalf("layout has %d lines, want 2", len(lines))
+			}
+			if lines[0].Start != 0 || lines[0].End != testCase.lineZeroEnd {
+				t.Errorf("line 0 range = %d..%d, want 0..%d", lines[0].Start, lines[0].End, testCase.lineZeroEnd)
+			}
+			if len(lines[0].Clusters) != 3 {
+				t.Errorf("line 0 clusters = %+v, want only the three characters before the break", lines[0].Clusters)
+			}
+			for clusterIndex, cluster := range lines[0].Clusters {
+				if cluster.Start != clusterIndex || cluster.End != clusterIndex+1 {
+					t.Errorf("line 0 cluster %d = %+v, want offsets %d..%d",
+						clusterIndex, cluster, clusterIndex, clusterIndex+1)
+				}
+			}
+			pastLineZero := driver.Point{
+				X: lines[0].Box.Origin.X + lines[0].Box.Size.Width + 50,
+				Y: lines[0].Box.Origin.Y + lines[0].Box.Size.Height/2,
+			}
+			if caret := layout.HitTest(pastLineZero); caret != (driver.Caret{Offset: 3}) {
+				t.Errorf("hit test past line 0 = %+v, want offset 3", caret)
+			}
+			if lines[1].Start != testCase.lineOneStart {
+				t.Errorf("line 1 starts at %d, want %d", lines[1].Start, testCase.lineOneStart)
+			}
+			if len(lines[1].Clusters) == 0 {
+				t.Fatal("line 1 has no clusters")
+			}
+			firstCluster := lines[1].Clusters[0]
+			lastCluster := lines[1].Clusters[len(lines[1].Clusters)-1]
+			if firstCluster.Start != testCase.lineOneStart || lastCluster.End != testCase.textEnd {
+				t.Errorf("line 1 clusters span %d..%d, want %d..%d",
+					firstCluster.Start, lastCluster.End, testCase.lineOneStart, testCase.textEnd)
+			}
+			pastLineOne := driver.Point{
+				X: lines[1].Box.Origin.X + lines[1].Box.Size.Width + 50,
+				Y: lines[1].Box.Origin.Y + lines[1].Box.Size.Height/2,
+			}
+			if caret := layout.HitTest(pastLineOne); caret.Offset != testCase.textEnd {
+				t.Errorf("hit test past line 1 = %+v, want offset %d", caret, testCase.textEnd)
+			}
+		})
+	}
+}
+
 func TestHiddenSpansSkipped(t *testing.T) {
 	black := driver.RGB(0x000000)
 	red := driver.RGB(0xff0000)

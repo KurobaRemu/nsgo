@@ -1690,8 +1690,8 @@ func (l *Layout) breaksAt(i int) bool {
 	if i < 0 || i >= l.utf16Units() {
 		return false
 	}
-	c := l.text[l.byteAt(i)]
-	return c == '\n' || c == '\r'
+	r, _ := utf8.DecodeRuneInString(l.text[l.byteAt(i):])
+	return isLineBreak(r)
 }
 
 // SelectionRects returns the boxes of the UTF-16 range from start to end
