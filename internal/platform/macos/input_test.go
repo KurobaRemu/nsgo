@@ -4,9 +4,11 @@ package macos
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/ebitengine/purego/objc"
@@ -361,6 +363,235 @@ func TestReadonlyInputSelects(t *testing.T) {
 			window.Send(sel("makeFirstResponder:"), objc.ID(0))
 			s.delete(v, false)
 		}
+	})
+}
+
+// TestReadonlySingleLineInputFocus checks that a single-line input that is
+// already read-only still takes keyboard focus, including the empty 1pt-wide
+// sink an editor places at its caret. Its field editor stays non-editable and
+// selectable, accessibility reports AXValue as read-only, blurring reports
+// EventBlur, and normal focus places the caret at the end without reporting
+// a whole-text selection. A selection set before focus is kept.
+func TestReadonlySingleLineInputFocus(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		width float64
+		text  string
+	}{
+		{"text", 240, "read only"},
+		{"empty-sink", 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			onMain(func() {
+				loadAppKit()
+				window := objc.ID(apple.Class("NSWindow")).Send(selAlloc).Send(sel("initWithContentRect:styleMask:backing:defer:"),
+					apple.Rect(0, 0, 400, 120), uint(0), uint(2), false)
+				window.Send(sel("setReleasedWhenClosed:"), false)
+				defer window.Send(selRelease)
+				// controlTextDidEndEditing: can arrive while the field editor is
+				// still resigning; let the run loop deliver the deferred blur.
+				pumpMain := func(done func() bool) {
+					for deadline := time.Now().Add(time.Second); !done() && time.Now().Before(deadline); {
+						until := objc.ID(apple.Class("NSDate")).Send(sel("dateWithTimeIntervalSinceNow:"), 0.01)
+						objc.ID(apple.Class("NSRunLoop")).Send(sel("mainRunLoop")).Send(sel("runUntilDate:"), until)
+					}
+				}
+				var events []driver.Event
+				eng := engine.Start(actionEngine{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{Event: func(_ uint32, e driver.Event) {
+					if e.Kind == driver.EventFocus || e.Kind == driver.EventBlur || e.Kind == driver.EventSelectionChange {
+						events = append(events, e)
+					}
+				}})
+				defer eng.Close()
+				s := &surface{window: window, engine: eng, views: make([]*view, 2), animator: driver.NewAnimator(func(driver.Event) {})}
+				v := s.create(driver.KindInput, 1)
+				s.views[v.id] = v
+				mask := driver.EventMask(1<<driver.EventFocus | 1<<driver.EventBlur | 1<<driver.EventSelectionChange)
+				v.events = mask
+				v.input.fs.Events = mask
+				window.Send(sel("contentView")).Send(selAddSubview, v.native)
+				v.native.Send(selSetFrame, apple.Rect(10, 10, tc.width, 30))
+				cfg := driver.InputConfig{
+					Readonly: true,
+					Style:    driver.TextStyle{Font: driver.Font{Size: 14, Weight: 400}, Color: driver.RGB(0)},
+					Content:  driver.Bounds{Size: driver.Size{Width: driver.Points(tc.width), Height: 20}},
+				}
+				v.configure(&cfg)
+				if tc.text != "" {
+					v.input.value(tc.text, 1)
+				}
+				v.native.Send(sel("layoutSubtreeIfNeeded"))
+				v.input.focus()
+				if !v.input.focused {
+					t.Fatal("read-only single-line input did not become focused")
+				}
+				if len(events) == 0 || events[0].Kind != driver.EventFocus || events[0].ID != v.id {
+					t.Fatalf("focus events = %+v, want EventFocus for input %d", events, v.id)
+				}
+				selections := func() []driver.Event {
+					var out []driver.Event
+					for _, ev := range events {
+						if ev.Kind == driver.EventSelectionChange {
+							out = append(out, ev)
+						}
+					}
+					return out
+				}
+				kindSequence := func(kind driver.EventKind) []driver.Event {
+					var out []driver.Event
+					for _, ev := range events {
+						if ev.Kind == kind {
+							out = append(out, ev)
+						}
+					}
+					return out
+				}
+				if got := selections(); tc.text != "" {
+					end := driver.UTF16Len(tc.text)
+					if len(got) != 1 || got[0].Index != end || got[0].Count != uint32(end) {
+						t.Errorf("focus selection events = %+v, want only the caret at %d", got, end)
+					}
+				} else if len(got) != 0 {
+					t.Errorf("empty input reported selection events = %+v, want none", got)
+				}
+				e := v.input.editor()
+				if e == 0 {
+					t.Fatal("read-only single-line input has no field editor while focused")
+				}
+				if !v.input.stillEditing() {
+					t.Fatal("the read-only field editor does not hold keyboard focus")
+				}
+				if objc.Send[bool](e, sel("isEditable")) || objc.Send[bool](v.input.field, sel("isEditable")) {
+					t.Error("the read-only field or its editor is editable")
+				}
+				if !objc.Send[bool](e, sel("isSelectable")) || !objc.Send[bool](v.input.field, sel("isSelectable")) {
+					t.Error("the read-only field or its editor is not selectable")
+				}
+				cell := v.input.field.Send(sel("cell"))
+				if objc.Send[bool](v.input.field, sel("accessibilityIsAttributeSettable:"), apple.NSString("AXValue")) {
+					t.Error("accessibility AXValue is settable on the read-only field")
+				}
+				if objc.Send[bool](cell, sel("accessibilityIsAttributeSettable:"), apple.NSString("AXValue")) {
+					t.Error("accessibility AXValue is settable on the read-only field cell")
+				}
+				if objc.Send[bool](e, sel("accessibilityIsAttributeSettable:"), apple.NSString("AXValue")) {
+					t.Error("accessibility AXValue is settable on the read-only field editor")
+				}
+				if tc.text != "" {
+					if got, want := objc.Send[apple.NSRange](e, selSelectedRange), (apple.NSRange{Location: uint(driver.UTF16Len(tc.text))}); got != want {
+						t.Errorf("focused selection = %+v, want caret at end %+v", got, want)
+					}
+				}
+
+				window.Send(selMakeFirstResponer, objc.ID(0))
+				pumpMain(func() bool {
+					return !v.input.focused && v.input.editor() == 0 && len(kindSequence(driver.EventBlur)) == 1
+				})
+				if v.input.focused {
+					t.Error("unfocusing left the input focused")
+				}
+				if v.input.editor() != 0 {
+					t.Error("unfocusing left the field editor attached")
+				}
+				if got := kindSequence(driver.EventBlur); len(got) != 1 || got[0].ID != v.id {
+					t.Errorf("after unfocusing blur events = %+v, want one EventBlur for input %d", got, v.id)
+				}
+
+				if tc.text != "" {
+					before := len(selections())
+					v.input.setSelection(driver.TextRange{Start: 1, End: 4})
+					v.input.focus()
+					if !v.input.focused {
+						t.Fatal("read-only input did not refocus with a pending selection")
+					}
+					if got, want := objc.Send[apple.NSRange](v.input.editor(), selSelectedRange), (apple.NSRange{Location: 1, Length: 3}); got != want {
+						t.Errorf("pending selection = %+v, want %+v", got, want)
+					}
+					if got := selections(); len(got) != before {
+						t.Errorf("pending selection reported events = %+v, want none", got[before:])
+					}
+					v.input.unfocus()
+					pumpMain(func() bool {
+						return !v.input.focused && v.input.editor() == 0 && len(kindSequence(driver.EventBlur)) == 2
+					})
+					if v.input.focused {
+						t.Error("programmatic blur left the input focused")
+					}
+					var order []driver.EventKind
+					for _, ev := range events {
+						if ev.Kind != driver.EventSelectionChange {
+							order = append(order, ev.Kind)
+						}
+					}
+					want := []driver.EventKind{driver.EventFocus, driver.EventBlur, driver.EventFocus, driver.EventBlur}
+					if !slices.Equal(order, want) {
+						t.Errorf("focus/blur sequence = %v, want %v", order, want)
+					}
+				}
+				s.delete(v, false)
+			})
+		})
+	}
+}
+
+// TestReadonlySingleLineInputFocusInOverlayPanel checks that a read-only
+// single-line input in an overlay's panel takes keyboard focus in that panel.
+func TestReadonlySingleLineInputFocusInOverlayPanel(t *testing.T) {
+	onMain(func() {
+		loadAppKit()
+		owner := objc.ID(apple.Class("NSWindow")).Send(selAlloc).Send(sel("initWithContentRect:styleMask:backing:defer:"),
+			apple.Rect(0, 0, 400, 120), uint(0), uint(2), false)
+		owner.Send(sel("setReleasedWhenClosed:"), false)
+		defer owner.Send(selRelease)
+		panel := objc.ID(apple.Class("NSWindow")).Send(selAlloc).Send(sel("initWithContentRect:styleMask:backing:defer:"),
+			apple.Rect(0, 0, 400, 120), uint(0), uint(2), false)
+		panel.Send(sel("setReleasedWhenClosed:"), false)
+		defer panel.Send(selRelease)
+		host := objc.ID(apple.Class("NSView")).Send(selAlloc).Send(sel("initWithFrame:"), apple.Rect(0, 0, 400, 120))
+		panel.Send(sel("setContentView:"), host)
+		host.Send(selRelease)
+
+		var events []driver.Event
+		eng := engine.Start(actionEngine{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{Event: func(_ uint32, e driver.Event) {
+			if e.Kind == driver.EventFocus || e.Kind == driver.EventBlur {
+				events = append(events, e)
+			}
+		}})
+		defer eng.Close()
+		s := &surface{window: owner, engine: eng, views: make([]*view, 2), animator: driver.NewAnimator(func(driver.Event) {})}
+		p := &overlayPanel{s: s, owner: owner, panel: panel, host: host}
+		prevPanels := overlayPanels
+		overlayPanels = append(overlayPanels, p)
+		defer func() { overlayPanels = prevPanels }()
+
+		v := s.create(driver.KindInput, 1)
+		s.views[v.id] = v
+		v.events = driver.EventMask(1<<driver.EventFocus | 1<<driver.EventBlur)
+		host.Send(selAddSubview, v.native)
+		v.native.Send(selSetFrame, apple.Rect(10, 10, 240, 24))
+		v.configure(&driver.InputConfig{
+			Readonly: true,
+			Content:  driver.Bounds{Size: driver.Size{Width: 240, Height: 24}},
+		})
+		v.native.Send(sel("layoutSubtreeIfNeeded"))
+		v.input.focus()
+		if !v.input.focused || !v.input.stillEditing() {
+			t.Fatalf("read-only overlay input did not focus: focused=%v stillEditing=%v", v.input.focused, v.input.stillEditing())
+		}
+		if !p.focused {
+			t.Error("the overlay panel did not take the keyboard focus")
+		}
+		if got, want := panel.Send(selFirstResponder), v.input.editor(); got == 0 || got != want {
+			t.Errorf("overlay panel first responder = %#x, want field editor %#x", got, want)
+		}
+		v.input.unfocus()
+		if v.input.focused {
+			t.Error("unfocusing the read-only overlay input left it focused")
+		}
+		if len(events) != 2 || events[0].Kind != driver.EventFocus || events[1].Kind != driver.EventBlur {
+			t.Errorf("overlay focus events = %+v, want EventFocus then EventBlur", events)
+		}
+		s.delete(v, false)
 	})
 }
 

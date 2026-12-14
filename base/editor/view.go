@@ -921,6 +921,7 @@ func (e *ed) sinkView() core.Node {
 	return core.Input{
 		Ref:            e.sinkRef,
 		Label:          e.p.Label,
+		Readonly:       e.p.ReadOnly,
 		AutoFocus:      e.p.AutoFocus,
 		Value:          e.sink.Get,
 		HideCaret:      true,

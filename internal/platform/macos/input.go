@@ -1081,7 +1081,36 @@ func (in *input) focus() {
 		in.caretAtEnd = true
 		defer func() { in.caretAtEnd = false }()
 	}
-	if p := overlayPanelOfWindow(w); p != nil {
+	p := overlayPanelOfWindow(w)
+	readonly := !in.multiline && in.fs.Config.Readonly && !in.fs.Config.Disabled
+	if readonly {
+		// AppKit refuses first responder to a non-editable field even when it
+		// selects text. selectText: attaches the shared field editor, which
+		// takes the focus when becomeFirstResponder cannot.
+		in.focusing = true
+		in.field.Send(sel("selectText:"), objc.ID(0))
+		e := in.editor()
+		if e != 0 {
+			if p != nil {
+				p.s.makeFirstResponder(e)
+			} else {
+				w.Send(selMakeFirstResponer, e)
+			}
+			if !pending && in.stillEditing() {
+				// selectText: selects everything; place the caret before
+				// focusing reports a transient whole-text selection.
+				caretToEnd(e)
+			}
+		}
+		in.focusing = false
+		if e == 0 || !in.stillEditing() {
+			return
+		}
+		in.quietEditor()
+		in.focusChanged(true)
+		return
+	}
+	if p != nil {
 		// In an overlay's panel, which takes the keyboard while it edits.
 		p.s.makeFirstResponder(in.field)
 	} else {
@@ -1097,6 +1126,12 @@ func (in *input) focus() {
 			in.fs.SetSelection(driver.TextRange{Start: int(n), End: int(n)})
 		}
 	}
+}
+
+// caretToEnd places a single-line field editor's caret after its text.
+func caretToEnd(e objc.ID) {
+	n := objc.Send[uint](e.Send(selString), selLength)
+	e.Send(selSetSelRange, apple.NSRange{Location: n})
 }
 
 // setSelection is ItemSelection: applied now if the editor is there, else
