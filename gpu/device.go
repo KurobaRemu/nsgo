@@ -2141,6 +2141,7 @@ type ComputePipeline struct {
 	id          driver.GPUID
 	epoch       uint32
 	desc        ComputePipelineDesc
+	cacheKey    string
 	retained    bool
 	retainedIdx int
 	cleanup     func()
@@ -2151,6 +2152,14 @@ func (p *ComputePipeline) retainedSlot() *int { return &p.retainedIdx }
 
 // ID returns the compute pipeline's numeric handle.
 func (p *ComputePipeline) ID() uint64 { return uint64(p.id) }
+
+// CacheKey returns the deterministic pipeline cache key computed from the compute pipeline's shader, bind group layouts, and math precision mode.
+func (p *ComputePipeline) CacheKey() string {
+	if p == nil {
+		return ""
+	}
+	return p.cacheKey
+}
 
 // Epoch returns the device epoch this compute pipeline currently belongs to.
 func (p *ComputePipeline) Epoch() uint32 {
@@ -3248,6 +3257,7 @@ func (d *Device) preparePipelineDesc(desc PipelineDesc) (driver.GPUPipelineDesc,
 		DepthStencil: dDS,
 		Targets:      dTargets,
 		SampleCount:  max(desc.SampleCount, 1),
+		PreciseMath:  desc.PreciseMath,
 	}
 	key := computePipelineCacheKey(desc, dd)
 	dd.CacheKey = key
@@ -3838,6 +3848,7 @@ func (d *Device) restoreRetainedFrom(prev *Device) {
 		cp.dev = d
 		cp.id = id
 		cp.epoch = d.generation
+		cp.cacheKey = dd.CacheKey
 		keepRetained(&d.retainedMu, &d.retainedComputePipelines, cp)
 	}
 }
@@ -3884,14 +3895,20 @@ func (d *Device) prepareComputePipelineDesc(desc ComputePipelineDesc) (driver.GP
 		}
 		layoutIDs[i] = l.id
 	}
-	return driver.GPUComputePipelineDesc{
+	dd := driver.GPUComputePipelineDesc{
 		Label: debugLabel(desc.Label),
 		Compute: driver.GPUShaderStage{
 			IR:         ir,
 			EntryPoint: ir.ComputeEntry,
 		},
-		Layouts: layoutIDs,
-	}, nil
+		Layouts:     layoutIDs,
+		PreciseMath: desc.PreciseMath,
+	}
+	dd.CacheKey = computeComputePipelineCacheKey(desc, dd)
+	if d.cache != nil {
+		dd.BlobCache = d.cache
+	}
+	return dd, nil
 }
 
 // CreateComputePipeline compiles and validates an immutable compute pipeline scoped to cx. Returns ErrUnsupported on devices where SupportsCompute() is false (such as WebGL 2 and OpenGL ES 3.0).
@@ -3909,6 +3926,7 @@ func (d *Device) CreateComputePipeline(cx *core.Scope, desc ComputePipelineDesc)
 		id:          id,
 		epoch:       d.generation,
 		desc:        desc,
+		cacheKey:    dd.CacheKey,
 		retained:    retained,
 		retainedIdx: -1,
 	}

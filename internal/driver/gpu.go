@@ -1126,6 +1126,7 @@ type GPUPipelineDesc struct {
 	DepthStencil    *GPUDepthStencilState
 	Targets         []GPUColorTargetState
 	SampleCount     int
+	PreciseMath     bool
 	CacheKey        string
 	CachedArtifacts *GPUPipelineArtifacts
 	BlobCache       GPUPipelineBlobCache
@@ -1133,9 +1134,12 @@ type GPUPipelineDesc struct {
 
 // GPUComputePipelineDesc describes an immutable compute pipeline.
 type GPUComputePipelineDesc struct {
-	Label   string
-	Compute GPUShaderStage
-	Layouts []GPUID
+	Label       string
+	Compute     GPUShaderStage
+	Layouts     []GPUID
+	PreciseMath bool
+	CacheKey    string
+	BlobCache   GPUPipelineBlobCache
 }
 
 // GPUTextureCopy identifies a subresource and origin within a GPU texture.

@@ -50,7 +50,7 @@ func gpuNewComputePipeline(dev objc.ID, devGen uint64, p *driver.GPUComputePipel
 	if err != nil {
 		return nil, err
 	}
-	lib, err := gpuGetMetalLibrary(dev, devGen, src.Source)
+	lib, err := gpuGetMetalLibrary(dev, devGen, src.Source, p.PreciseMath)
 	if err != nil {
 		return nil, err
 	}
@@ -60,10 +60,9 @@ func gpuNewComputePipeline(dev objc.ID, devGen uint64, p *driver.GPUComputePipel
 		return nil, fmt.Errorf("the Metal library lacks compute entry point %q", src.ComputeEntry)
 	}
 	defer fn.Send(selRelease)
-	var errObj objc.ID
-	state := dev.Send(sel("newComputePipelineStateWithFunction:error:"), fn, unsafe.Pointer(&errObj))
-	if state == 0 {
-		return nil, fmt.Errorf("%s", errorText(errObj))
+	state, err := gpuNewComputePipelineState(dev, fn, p)
+	if err != nil {
+		return nil, err
 	}
 	ws := src.WorkgroupSize
 	threads := gpuOrigin{X: uint(max(ws[0], 1)), Y: uint(max(ws[1], 1)), Z: uint(max(ws[2], 1))}
@@ -78,6 +77,51 @@ func gpuNewComputePipeline(dev objc.ID, devGen uint64, p *driver.GPUComputePipel
 	}
 	gp.bufferSizes = mslBufferSizesToGPU(src.BufferSizesSlot, src.BufferSizeBindings, driver.GPUStageCompute)
 	return gp, nil
+}
+
+// gpuNewComputePipelineState creates the MTLComputePipelineState for fn, reusing and populating a Metal binary archive in p.BlobCache when configured.
+func gpuNewComputePipelineState(dev, fn objc.ID, p *driver.GPUComputePipelineDesc) (objc.ID, error) {
+	if p != nil && p.BlobCache != nil && p.CacheKey != "" {
+		if cls := Class("MTLComputePipelineDescriptor"); cls != 0 {
+			d := objc.ID(cls).Send(selNew)
+			if d != 0 {
+				defer d.Send(selRelease)
+				d.Send(sel("setComputeFunction:"), fn)
+				var archive objc.ID
+				if data, ok := p.BlobCache.GetBackendBlob(p.CacheKey, "metal"); ok && len(data) > 0 {
+					if archive = gpuLoadMetalBinaryArchive(dev, data); archive != 0 {
+						defer archive.Send(selRelease)
+						arr := objc.ID(Class("NSArray")).Send(sel("arrayWithObject:"), archive)
+						d.Send(sel("setBinaryArchives:"), arr)
+					}
+				}
+				var errObj objc.ID
+				s := dev.Send(sel("newComputePipelineStateWithDescriptor:options:reflection:error:"), d, uint(0), unsafe.Pointer(nil), unsafe.Pointer(&errObj))
+				if s == 0 && archive != 0 {
+					// Stale or incompatible binary archive: retry cleanly without it.
+					d.Send(sel("setBinaryArchives:"), objc.ID(0))
+					errObj = 0
+					s = dev.Send(sel("newComputePipelineStateWithDescriptor:options:reflection:error:"), d, uint(0), unsafe.Pointer(nil), unsafe.Pointer(&errObj))
+					archive = 0
+				}
+				if s == 0 {
+					return 0, fmt.Errorf("%s", errorText(errObj))
+				}
+				if archive == 0 {
+					if data := gpuSaveMetalComputeBinaryArchive(dev, d); len(data) > 0 {
+						_ = p.BlobCache.PutBackendBlob(p.CacheKey, "metal", data)
+					}
+				}
+				return s, nil
+			}
+		}
+	}
+	var errObj objc.ID
+	s := dev.Send(sel("newComputePipelineStateWithFunction:error:"), fn, unsafe.Pointer(&errObj))
+	if s == 0 {
+		return 0, fmt.Errorf("%s", errorText(errObj))
+	}
+	return s, nil
 }
 
 // computeState is what a compute pass has bound so far.

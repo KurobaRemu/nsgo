@@ -1171,7 +1171,18 @@ type d3dCompiledHLSL struct {
 var hlslCompilePipeline = hlsl.CompilePipeline
 
 // d3dCompileFlagsDefault selects D3DCompile's default flags (0 == D3DCOMPILE_OPTIMIZATION_LEVEL1).
-const d3dCompileFlagsDefault uint32 = 0
+const (
+	d3dCompileFlagsDefault       uint32 = 0
+	d3dCompileFlagIEEEStrictness uint32 = 1 << 13 // D3DCOMPILE_IEEE_STRICTNESS (/Gis)
+)
+
+// d3dCompileFlags returns the D3DCompile flags for a pipeline, adding D3DCOMPILE_IEEE_STRICTNESS when preciseMath is true.
+func d3dCompileFlags(preciseMath bool) uint32 {
+	if preciseMath {
+		return d3dCompileFlagsDefault | d3dCompileFlagIEEEStrictness
+	}
+	return d3dCompileFlagsDefault
+}
 
 // d3dHLSLCacheKey computes a deterministic SHA-256 hex digest of (source, entry, target, flags) for process-wide and persistent DXBC bytecode caching (#3718).
 func d3dHLSLCacheKey(src, entry, target string, flags uint32) string {

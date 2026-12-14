@@ -797,3 +797,72 @@ fn fs_main() -> @location(0) vec4<f32> {
 		}
 	}
 }
+
+func TestMetalCompileOptionsAndLibraryCachePreciseMath(t *testing.T) {
+	if opts := gpuMetalCompileOptions(false); opts != 0 {
+		opts.Send(selRelease)
+		t.Fatalf("gpuMetalCompileOptions(false) = %v, want 0", opts)
+	}
+	opts := gpuMetalCompileOptions(true)
+	if opts == 0 {
+		t.Fatal("gpuMetalCompileOptions(true) = 0, want non-nil MTLCompileOptions")
+	}
+	defer opts.Send(selRelease)
+	if objc.Send[bool](opts, sel("respondsToSelector:"), sel("mathMode")) {
+		if got := objc.Send[int](opts, sel("mathMode")); got != mtlMathModeSafe {
+			t.Fatalf("MTLCompileOptions.mathMode = %d, want MTLMathModeSafe (%d)", got, mtlMathModeSafe)
+		}
+		if objc.Send[bool](opts, sel("respondsToSelector:"), sel("mathFloatingPointFunctions")) {
+			if got := objc.Send[int](opts, sel("mathFloatingPointFunctions")); got != mtlMathFloatingPointFunctionsPrecise {
+				t.Fatalf("MTLCompileOptions.mathFloatingPointFunctions = %d, want MTLMathFloatingPointFunctionsPrecise (%d)", got, mtlMathFloatingPointFunctionsPrecise)
+			}
+		}
+	} else if objc.Send[bool](opts, sel("respondsToSelector:"), sel("fastMathEnabled")) {
+		if got := objc.Send[bool](opts, sel("fastMathEnabled")); got {
+			t.Fatalf("MTLCompileOptions.fastMathEnabled = true, want false")
+		}
+	}
+
+	dev, devGen := retainMetalDevice()
+	if dev == 0 {
+		t.Skip("no Metal device available")
+	}
+	defer dev.Send(selRelease)
+	const src = `
+#include <metal_stdlib>
+using namespace metal;
+kernel void noop(device uint* out [[buffer(0)]]) {
+	out[0] = 1u;
+}
+`
+	fastLib, err := gpuGetMetalLibrary(dev, devGen, src, false)
+	if err != nil {
+		t.Fatalf("gpuGetMetalLibrary(precise=false): %v", err)
+	}
+	defer fastLib.Send(selRelease)
+
+	preciseLib, err := gpuGetMetalLibrary(dev, devGen, src, true)
+	if err != nil {
+		t.Fatalf("gpuGetMetalLibrary(precise=true): %v", err)
+	}
+	defer preciseLib.Send(selRelease)
+
+	if fastLib == preciseLib {
+		t.Fatalf("mtlLibCache returned identical MTLLibrary for preciseMath=false and true")
+	}
+
+	preciseLib2, err := gpuGetMetalLibrary(dev, devGen, src, true)
+	if err != nil {
+		t.Fatalf("gpuGetMetalLibrary(precise=true) second call: %v", err)
+	}
+	defer preciseLib2.Send(selRelease)
+	if preciseLib2 != preciseLib {
+		t.Fatalf("mtlLibCache missed on repeated preciseMath=true lookup")
+	}
+
+	// Verify gpuMetalPreciseSource places the FP_CONTRACT pragma right after #include <metal_stdlib>.
+	gotSrc := gpuMetalPreciseSource("#include <metal_stdlib>\nusing namespace metal;\n")
+	if want := "#include <metal_stdlib>\n#pragma STDC FP_CONTRACT OFF\nusing namespace metal;\n"; gotSrc != want {
+		t.Fatalf("gpuMetalPreciseSource = %q, want %q", gotSrc, want)
+	}
+}

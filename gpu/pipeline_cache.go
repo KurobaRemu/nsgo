@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash"
 	"math"
 	"os"
 	"path/filepath"
@@ -366,153 +367,192 @@ func writeFileAtomic(dst string, data []byte) error {
 	return nil
 }
 
-// computePipelineCacheKey derives a deterministic SHA-256 hex digest from the cache and translator version, each stage's shader IR and entry point, bind group layout schemas, vertex layouts, primitive state, depth/stencil state, color targets, and sample count. Runtime handle IDs and pointer addresses are never hashed so keys stay identical across app launches.
-func computePipelineCacheKey(desc PipelineDesc, dd driver.GPUPipelineDesc) string {
-	h := sha256.New()
-	var buf [8]byte
-	writeU32 := func(v uint32) {
-		binary.LittleEndian.PutUint32(buf[:4], v)
-		_, _ = h.Write(buf[:4])
-	}
-	writeU64 := func(v uint64) {
-		binary.LittleEndian.PutUint64(buf[:8], v)
-		_, _ = h.Write(buf[:8])
-	}
-	writeU8 := func(v uint8) {
-		buf[0] = v
-		_, _ = h.Write(buf[:1])
-	}
-	writeBool := func(b bool) {
-		if b {
-			writeU8(1)
-		} else {
-			writeU8(0)
-		}
-	}
-	writeStr := func(s string) {
-		writeU32(uint32(len(s)))
-		_, _ = h.Write([]byte(s))
-	}
-	var cachedIR *shaderir.Program
-	var cachedIRRaw []byte
-	var cachedIRErr error
-	writeStageIR := func(ir *shaderir.Program, mod *ShaderModule) {
-		var fallbackSource string
-		if mod != nil {
-			fallbackSource = mod.source
-		}
-		if ir == nil {
-			writeU8(0)
-			writeStr(fallbackSource)
-			return
-		}
-		var raw []byte
-		var err error
-		if ir == cachedIR {
-			raw, err = cachedIRRaw, cachedIRErr
-		} else {
-			raw, err = shaderir.MarshalProgram(ir)
-			cachedIR, cachedIRRaw, cachedIRErr = ir, raw, err
-		}
-		if err == nil {
-			writeU8(1)
-			writeU32(uint32(len(raw)))
-			_, _ = h.Write(raw)
-			return
-		}
-		writeU8(2)
-		_, _ = h.Write(ir.SourceID[:])
-		writeStr(ir.VertexEntry)
-		writeStr(ir.FragmentEntry)
-		writeStr(ir.ComputeEntry)
-		writeStr(fallbackSource)
-	}
+type pipelineKeyHasher struct {
+	h           hash.Hash
+	buf         [8]byte
+	cachedIR    *shaderir.Program
+	cachedIRRaw []byte
+	cachedIRErr error
+}
 
-	writeU32(pipelineCacheFormatVersion)
-	writeStr(currentTranslatorVersion())
-	writeStageIR(dd.Vertex.IR, desc.Vertex.Module)
-	writeStr(desc.Vertex.EntryPoint)
-	writeStageIR(dd.Fragment.IR, desc.Fragment.Module)
-	writeStr(desc.Fragment.EntryPoint)
+func newPipelineKeyHasher() *pipelineKeyHasher {
+	return &pipelineKeyHasher{h: sha256.New()}
+}
 
-	// Bind group layout schemas (not runtime GPUIDs).
-	writeU32(uint32(len(desc.Layouts)))
-	for _, l := range desc.Layouts {
+func (k *pipelineKeyHasher) writeU32(v uint32) {
+	binary.LittleEndian.PutUint32(k.buf[:4], v)
+	_, _ = k.h.Write(k.buf[:4])
+}
+
+func (k *pipelineKeyHasher) writeU64(v uint64) {
+	binary.LittleEndian.PutUint64(k.buf[:8], v)
+	_, _ = k.h.Write(k.buf[:8])
+}
+
+func (k *pipelineKeyHasher) writeU8(v uint8) {
+	k.buf[0] = v
+	_, _ = k.h.Write(k.buf[:1])
+}
+
+func (k *pipelineKeyHasher) writeBool(b bool) {
+	if b {
+		k.writeU8(1)
+	} else {
+		k.writeU8(0)
+	}
+}
+
+func (k *pipelineKeyHasher) writeStr(s string) {
+	k.writeU32(uint32(len(s)))
+	_, _ = k.h.Write([]byte(s))
+}
+
+func (k *pipelineKeyHasher) writeStageIR(ir *shaderir.Program, mod *ShaderModule) {
+	var fallbackSource string
+	if mod != nil {
+		fallbackSource = mod.source
+	}
+	if ir == nil {
+		k.writeU8(0)
+		k.writeStr(fallbackSource)
+		return
+	}
+	var raw []byte
+	var err error
+	if ir == k.cachedIR {
+		raw, err = k.cachedIRRaw, k.cachedIRErr
+	} else {
+		raw, err = shaderir.MarshalProgram(ir)
+		k.cachedIR, k.cachedIRRaw, k.cachedIRErr = ir, raw, err
+	}
+	if err == nil {
+		k.writeU8(1)
+		k.writeU32(uint32(len(raw)))
+		_, _ = k.h.Write(raw)
+		return
+	}
+	k.writeU8(2)
+	_, _ = k.h.Write(ir.SourceID[:])
+	k.writeStr(ir.VertexEntry)
+	k.writeStr(ir.FragmentEntry)
+	k.writeStr(ir.ComputeEntry)
+	k.writeStr(fallbackSource)
+}
+
+func (k *pipelineKeyHasher) writeLayouts(layouts []*BindGroupLayout) {
+	k.writeU32(uint32(len(layouts)))
+	for _, l := range layouts {
 		if l == nil {
-			writeU32(0)
+			k.writeU32(0)
 			continue
 		}
-		writeU32(uint32(len(l.entries)))
+		k.writeU32(uint32(len(l.entries)))
 		for _, e := range l.entries {
 			vis := e.Visibility
 			if vis == 0 {
 				vis = StageAll
 			}
-			writeU32(e.Binding)
-			writeU8(uint8(vis))
-			writeU8(uint8(e.Type))
-			writeBool(e.HasDynamicOffset)
+			k.writeU32(e.Binding)
+			k.writeU8(uint8(vis))
+			k.writeU8(uint8(e.Type))
+			k.writeBool(e.HasDynamicOffset)
 		}
 	}
+}
+
+func (k *pipelineKeyHasher) sumHex() string {
+	return hex.EncodeToString(k.h.Sum(nil))
+}
+
+// computePipelineCacheKey derives a deterministic SHA-256 hex digest from the cache and translator version, each stage's shader IR and entry point, bind group layout schemas, vertex layouts, primitive state, depth/stencil state, color targets, sample count, and math precision mode. Runtime handle IDs and pointer addresses are never hashed so keys stay identical across app launches.
+func computePipelineCacheKey(desc PipelineDesc, dd driver.GPUPipelineDesc) string {
+	k := newPipelineKeyHasher()
+
+	k.writeU32(pipelineCacheFormatVersion)
+	k.writeStr(currentTranslatorVersion())
+	k.writeStageIR(dd.Vertex.IR, desc.Vertex.Module)
+	k.writeStr(desc.Vertex.EntryPoint)
+	k.writeStageIR(dd.Fragment.IR, desc.Fragment.Module)
+	k.writeStr(desc.Fragment.EntryPoint)
+
+	// Bind group layout schemas (not runtime GPUIDs).
+	k.writeLayouts(desc.Layouts)
 
 	// Vertex buffer layouts.
-	writeU32(uint32(len(dd.VertexBuffers)))
+	k.writeU32(uint32(len(dd.VertexBuffers)))
 	for _, vb := range dd.VertexBuffers {
-		writeU64(vb.Stride)
-		writeU8(uint8(vb.StepMode))
-		writeU32(uint32(len(vb.Attributes)))
+		k.writeU64(vb.Stride)
+		k.writeU8(uint8(vb.StepMode))
+		k.writeU32(uint32(len(vb.Attributes)))
 		for _, a := range vb.Attributes {
-			writeU32(a.Location)
-			writeU64(a.Offset)
-			writeU8(uint8(a.Format))
+			k.writeU32(a.Location)
+			k.writeU64(a.Offset)
+			k.writeU8(uint8(a.Format))
 		}
 	}
 
 	// Primitive state.
-	writeU8(uint8(dd.Primitive.Topology))
-	writeU8(uint8(dd.Primitive.FrontFace))
-	writeU8(uint8(dd.Primitive.CullMode))
+	k.writeU8(uint8(dd.Primitive.Topology))
+	k.writeU8(uint8(dd.Primitive.FrontFace))
+	k.writeU8(uint8(dd.Primitive.CullMode))
 
 	// Depth/stencil state.
-	writeBool(dd.DepthStencil != nil)
+	k.writeBool(dd.DepthStencil != nil)
 	if dd.DepthStencil != nil {
-		writeU8(uint8(dd.DepthStencil.Format))
-		writeBool(dd.DepthStencil.DepthWrite)
-		writeU8(uint8(dd.DepthStencil.DepthCompare))
-		writeU32(uint32(dd.DepthStencil.DepthBias))
-		writeU32(math.Float32bits(dd.DepthStencil.DepthBiasSlopeScale))
+		k.writeU8(uint8(dd.DepthStencil.Format))
+		k.writeBool(dd.DepthStencil.DepthWrite)
+		k.writeU8(uint8(dd.DepthStencil.DepthCompare))
+		k.writeU32(uint32(dd.DepthStencil.DepthBias))
+		k.writeU32(math.Float32bits(dd.DepthStencil.DepthBiasSlopeScale))
 		// Stencil state and the bias clamp are hashed only when set, so keys of pipelines without them stay unchanged.
 		if desc.DepthStencil != nil && (desc.DepthStencil.usesStencilTest() || dd.DepthStencil.DepthBiasClamp != 0) {
 			for _, f := range [2]driver.GPUStencilFaceState{dd.DepthStencil.StencilFront, dd.DepthStencil.StencilBack} {
-				writeU8(uint8(f.Compare))
-				writeU8(uint8(f.FailOp))
-				writeU8(uint8(f.DepthFailOp))
-				writeU8(uint8(f.PassOp))
+				k.writeU8(uint8(f.Compare))
+				k.writeU8(uint8(f.FailOp))
+				k.writeU8(uint8(f.DepthFailOp))
+				k.writeU8(uint8(f.PassOp))
 			}
-			writeU32(dd.DepthStencil.StencilReadMask)
-			writeU32(dd.DepthStencil.StencilWriteMask)
-			writeU32(math.Float32bits(dd.DepthStencil.DepthBiasClamp))
+			k.writeU32(dd.DepthStencil.StencilReadMask)
+			k.writeU32(dd.DepthStencil.StencilWriteMask)
+			k.writeU32(math.Float32bits(dd.DepthStencil.DepthBiasClamp))
 		}
 	}
 
 	// Color targets.
-	writeU32(uint32(len(dd.Targets)))
+	k.writeU32(uint32(len(dd.Targets)))
 	for _, t := range dd.Targets {
-		writeU8(uint8(t.Format))
-		writeU8(uint8(t.WriteMask))
-		writeBool(t.Blend != nil)
+		k.writeU8(uint8(t.Format))
+		k.writeU8(uint8(t.WriteMask))
+		k.writeBool(t.Blend != nil)
 		if t.Blend != nil {
-			writeU8(uint8(t.Blend.Color.SrcFactor))
-			writeU8(uint8(t.Blend.Color.DstFactor))
-			writeU8(uint8(t.Blend.Color.Operation))
-			writeU8(uint8(t.Blend.Alpha.SrcFactor))
-			writeU8(uint8(t.Blend.Alpha.DstFactor))
-			writeU8(uint8(t.Blend.Alpha.Operation))
+			k.writeU8(uint8(t.Blend.Color.SrcFactor))
+			k.writeU8(uint8(t.Blend.Color.DstFactor))
+			k.writeU8(uint8(t.Blend.Color.Operation))
+			k.writeU8(uint8(t.Blend.Alpha.SrcFactor))
+			k.writeU8(uint8(t.Blend.Alpha.DstFactor))
+			k.writeU8(uint8(t.Blend.Alpha.Operation))
 		}
 	}
 
-	writeU32(uint32(dd.SampleCount))
-	return hex.EncodeToString(h.Sum(nil))
+	k.writeU32(uint32(dd.SampleCount))
+	// PreciseMath is hashed only when set so keys of default fast-math pipelines stay unchanged.
+	if dd.PreciseMath {
+		k.writeU8(1)
+	}
+	return k.sumHex()
+}
+
+// computeComputePipelineCacheKey derives a deterministic SHA-256 hex digest for a compute pipeline from the cache and translator version, compute stage shader IR and entry point, bind group layout schemas, and math precision mode.
+func computeComputePipelineCacheKey(desc ComputePipelineDesc, dd driver.GPUComputePipelineDesc) string {
+	k := newPipelineKeyHasher()
+	k.writeU32(pipelineCacheFormatVersion)
+	k.writeStr(currentTranslatorVersion())
+	k.writeStr("compute")
+	k.writeStageIR(dd.Compute.IR, desc.Compute.Module)
+	k.writeStr(dd.Compute.EntryPoint)
+	k.writeLayouts(desc.Layouts)
+	k.writeBool(dd.PreciseMath)
+	return k.sumHex()
 }
 
 // compilePipelineArtifactsHook optionally intercepts compilePipelineArtifacts in package-internal tests.

@@ -1515,3 +1515,19 @@ func TestD3DCompilePipelineHLSLPreservesRenamedEntries(t *testing.T) {
 		t.Fatalf("warm entries = (%q, %q), want (nsgo_entry_float, nsgo_entry_sample)", warm.VertexEntry, warm.PixelEntry)
 	}
 }
+
+func TestD3DCompileFlagsPreciseMathAndCacheSeparation(t *testing.T) {
+	if got := d3dCompileFlags(false); got != d3dCompileFlagsDefault {
+		t.Fatalf("d3dCompileFlags(false) = 0x%x, want 0x%x", got, d3dCompileFlagsDefault)
+	}
+	wantPrecise := d3dCompileFlagsDefault | d3dCompileFlagIEEEStrictness
+	if got := d3dCompileFlags(true); got != wantPrecise {
+		t.Fatalf("d3dCompileFlags(true) = 0x%x, want 0x%x", got, wantPrecise)
+	}
+	const src = "float4 main() : SV_Target { return float4(1, 0, 0, 1); }"
+	fastKey := d3dHLSLCacheKey(src, "main", "ps_5_0", d3dCompileFlags(false))
+	preciseKey := d3dHLSLCacheKey(src, "main", "ps_5_0", d3dCompileFlags(true))
+	if fastKey == preciseKey {
+		t.Fatalf("d3dHLSLCacheKey collided for default and precise math flags: %q", fastKey)
+	}
+}

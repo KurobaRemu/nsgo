@@ -169,13 +169,13 @@ func d3dCompileHLSLRaw(src, entry, target string, flags uint32) ([]byte, string)
 }
 
 // compileHLSLDetailedCached compiles entry of src for target (vs_5_0 / ps_5_0), reusing compiled DXBC bytecode across devices via globalHLSLCache and optional persistent blobCache (#3718, #3828).
-func compileHLSLDetailedCached(src, entry, target string, blobCache driver.GPUPipelineBlobCache) ([]byte, string) {
-	return globalHLSLCache.GetOrCompile(src, entry, target, d3dCompileFlagsDefault, blobCache, d3dCompileHLSLRaw)
+func compileHLSLDetailedCached(src, entry, target string, flags uint32, blobCache driver.GPUPipelineBlobCache) ([]byte, string) {
+	return globalHLSLCache.GetOrCompile(src, entry, target, flags, blobCache, d3dCompileHLSLRaw)
 }
 
 // compileHLSLDetailed compiles entry of src for target (vs_5_0 / ps_5_0), returning cached or freshly compiled DXBC bytecode or the compiler's diagnostic text.
 func compileHLSLDetailed(src, entry, target string) ([]byte, string) {
-	return compileHLSLDetailedCached(src, entry, target, nil)
+	return compileHLSLDetailedCached(src, entry, target, d3dCompileFlagsDefault, nil)
 }
 
 // --- Native D3D11 resource wrappers implementing d3dReleaser ---
@@ -855,9 +855,13 @@ func (n *d3d11NativeOps) CreatePipeline(
 	if err != nil {
 		return nil, driver.GPUErrorFailed, 0, err
 	}
-	var blobCache driver.GPUPipelineBlobCache
+	var (
+		blobCache driver.GPUPipelineBlobCache
+		flags     = d3dCompileFlagsDefault
+	)
 	if desc != nil {
 		blobCache = desc.BlobCache
+		flags = d3dCompileFlags(desc.PreciseMath)
 	}
 	var (
 		vsBC, psBC     []byte
@@ -867,13 +871,13 @@ func (n *d3d11NativeOps) CreatePipeline(
 		// Compile vertex and pixel HLSL stages concurrently on worker threads; D3DCompile is pure CPU and thread-safe, while D3D11 device calls stay on this goroutine.
 		psDone := make(chan struct{})
 		go func() {
-			psBC, psDiag = compileHLSLDetailedCached(compiled.PixelSource, compiled.PixelEntry, "ps_5_0", blobCache)
+			psBC, psDiag = compileHLSLDetailedCached(compiled.PixelSource, compiled.PixelEntry, "ps_5_0", flags, blobCache)
 			close(psDone)
 		}()
-		vsBC, vsDiag = compileHLSLDetailedCached(compiled.VertexSource, compiled.VertexEntry, "vs_5_0", blobCache)
+		vsBC, vsDiag = compileHLSLDetailedCached(compiled.VertexSource, compiled.VertexEntry, "vs_5_0", flags, blobCache)
 		<-psDone
 	} else {
-		vsBC, vsDiag = compileHLSLDetailedCached(compiled.VertexSource, compiled.VertexEntry, "vs_5_0", blobCache)
+		vsBC, vsDiag = compileHLSLDetailedCached(compiled.VertexSource, compiled.VertexEntry, "vs_5_0", flags, blobCache)
 	}
 	if vsDiag != "" {
 		return nil, driver.GPUErrorShaderCompile, 0, fmt.Errorf("d3d11: vertex HLSL compile: %s", vsDiag)

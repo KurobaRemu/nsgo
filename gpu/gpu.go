@@ -746,15 +746,19 @@ type PipelineDesc struct {
 	DepthStencil  *DepthStencilState
 	Targets       []ColorTargetState
 	SampleCount   int
-	Retained      bool // opt in to automatic recreation after device loss
+	// PreciseMath disables unsafe fast-math compiler optimizations (such as assuming no NaN/infinity and contracting a*b - c*d into FMA) where the backend supports it: Metal (MTLMathModeSafe / fastMathEnabled = NO) and Direct3D 11 (D3DCOMPILE_IEEE_STRICTNESS). The software renderer always follows IEEE-754 arithmetic.
+	PreciseMath bool
+	Retained    bool // opt in to automatic recreation after device loss
 }
 
 // ComputePipelineDesc configures Device.CreateComputePipeline.
 type ComputePipelineDesc struct {
-	Label    string
-	Compute  ShaderStage
-	Layouts  []*BindGroupLayout
-	Retained bool // opt in to automatic recreation after device loss
+	Label   string
+	Compute ShaderStage
+	Layouts []*BindGroupLayout
+	// PreciseMath disables unsafe fast-math compiler optimizations (such as assuming no NaN/infinity and contracting a*b - c*d into FMA) where the backend supports it: Metal (MTLMathModeSafe / fastMathEnabled = NO). The software renderer always follows IEEE-754 arithmetic.
+	PreciseMath bool
+	Retained    bool // opt in to automatic recreation after device loss
 }
 
 // LoadOp selects how an attachment is initialized at the start of a RenderPass.

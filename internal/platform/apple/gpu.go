@@ -1340,13 +1340,24 @@ func compileMetalPipeline(p *driver.GPUPipelineDesc) (compiledMetalPipeline, err
 	}, nil
 }
 
-// mtlLibCache caches compiled MTLLibrary handles process-wide on the active Metal device and generation by SHA-256 of MSL source so repeated pipelines and devices avoid invoking Metal's source compiler again.
+// mtlLibCacheKey identifies a compiled MTLLibrary by MSL source hash and math precision mode so fast-math and precise-math libraries never collide.
+type mtlLibCacheKey struct {
+	hash        [32]byte
+	preciseMath bool
+}
+
+const (
+	mtlMathModeSafe                      = 0 // MTLMathModeSafe (macOS 15+ / iOS 18+)
+	mtlMathFloatingPointFunctionsPrecise = 1 // MTLMathFloatingPointFunctionsPrecise (macOS 15+ / iOS 18+)
+)
+
+// mtlLibCache caches compiled MTLLibrary handles process-wide on the active Metal device and generation by SHA-256 of MSL source and math precision mode so repeated pipelines and devices avoid invoking Metal's source compiler again.
 var (
 	mtlLibCacheMu    sync.Mutex
 	mtlLibCacheDev   objc.ID
 	mtlLibCacheGen   uint64
-	mtlLibCache      = map[[32]byte]objc.ID{}
-	mtlLibCacheOrder [][32]byte
+	mtlLibCache      = map[mtlLibCacheKey]objc.ID{}
+	mtlLibCacheOrder []mtlLibCacheKey
 	selRetain        = sel("retain")
 )
 
@@ -1370,11 +1381,45 @@ func clearMetalLibCache() {
 	}
 }
 
-func gpuGetMetalLibrary(dev objc.ID, devGen uint64, source string) (objc.ID, error) {
+// gpuMetalCompileOptions returns 0 for Metal's default fast math, or a newly allocated MTLCompileOptions configured for strict IEEE-754 math when preciseMath is true. The caller must release a non-zero return value.
+func gpuMetalCompileOptions(preciseMath bool) objc.ID {
+	if !preciseMath {
+		return 0
+	}
+	cls := Class("MTLCompileOptions")
+	if cls == 0 {
+		return 0
+	}
+	opts := objc.ID(cls).Send(selNew)
+	if opts == 0 {
+		return 0
+	}
+	if objc.Send[bool](opts, sel("respondsToSelector:"), sel("setMathMode:")) {
+		opts.Send(sel("setMathMode:"), int(mtlMathModeSafe))
+		if objc.Send[bool](opts, sel("respondsToSelector:"), sel("setMathFloatingPointFunctions:")) {
+			opts.Send(sel("setMathFloatingPointFunctions:"), int(mtlMathFloatingPointFunctionsPrecise))
+		}
+	} else if objc.Send[bool](opts, sel("respondsToSelector:"), sel("setFastMathEnabled:")) {
+		opts.Send(sel("setFastMathEnabled:"), false)
+	}
+	return opts
+}
+
+// gpuMetalPreciseSource disables floating-point expression contraction (FMA fusion) in Metal source. Even with MTLMathModeSafe / fastMathEnabled = NO, Metal's Clang frontend defaults to FP_CONTRACT ON within a single expression (e.g. a * b - c * d fusing into fma), so #pragma STDC FP_CONTRACT OFF is required for exact separate-rounding semantics.
+func gpuMetalPreciseSource(source string) string {
+	const inc = "#include <metal_stdlib>\n"
+	const pragma = "#pragma STDC FP_CONTRACT OFF\n"
+	if after, ok := strings.CutPrefix(source, inc); ok {
+		return inc + pragma + after
+	}
+	return pragma + source
+}
+
+func gpuGetMetalLibrary(dev objc.ID, devGen uint64, source string, preciseMath bool) (objc.ID, error) {
 	if dev == 0 {
 		return 0, fmt.Errorf("no active Metal device")
 	}
-	key := sha256.Sum256([]byte(source))
+	key := mtlLibCacheKey{hash: sha256.Sum256([]byte(source)), preciseMath: preciseMath}
 	mtlLibCacheMu.Lock()
 	if mtlLibCacheDev != dev || mtlLibCacheGen != devGen {
 		for k, lib := range mtlLibCache {
@@ -1392,8 +1437,16 @@ func gpuGetMetalLibrary(dev objc.ID, devGen uint64, source string) (objc.ID, err
 	}
 	mtlLibCacheMu.Unlock()
 
+	compileSource := source
+	opts := gpuMetalCompileOptions(preciseMath)
+	if opts != 0 {
+		defer opts.Send(selRelease)
+	}
+	if preciseMath {
+		compileSource = gpuMetalPreciseSource(source)
+	}
 	var errObj objc.ID
-	lib := dev.Send(sel("newLibraryWithSource:options:error:"), NSString(source), objc.ID(0), unsafe.Pointer(&errObj))
+	lib := dev.Send(sel("newLibraryWithSource:options:error:"), NSString(compileSource), opts, unsafe.Pointer(&errObj))
 	if lib == 0 {
 		return 0, fmt.Errorf("%s", errorText(errObj))
 	}
@@ -1451,6 +1504,14 @@ func gpuLoadMetalBinaryArchive(dev objc.ID, data []byte) objc.ID {
 }
 
 func gpuSaveMetalBinaryArchive(dev objc.ID, pipeDesc objc.ID) []byte {
+	return gpuSaveMetalBinaryArchiveWith(dev, pipeDesc, sel("addRenderPipelineFunctionsWithDescriptor:error:"))
+}
+
+func gpuSaveMetalComputeBinaryArchive(dev objc.ID, pipeDesc objc.ID) []byte {
+	return gpuSaveMetalBinaryArchiveWith(dev, pipeDesc, sel("addComputePipelineFunctionsWithDescriptor:error:"))
+}
+
+func gpuSaveMetalBinaryArchiveWith(dev objc.ID, pipeDesc objc.ID, addSel objc.SEL) []byte {
 	if pipeDesc == 0 || dev == 0 {
 		return nil
 	}
@@ -1470,7 +1531,7 @@ func gpuSaveMetalBinaryArchive(dev objc.ID, pipeDesc objc.ID) []byte {
 	}
 	defer archive.Send(selRelease)
 	errObj = 0
-	if !objc.Send[bool](archive, sel("addRenderPipelineFunctionsWithDescriptor:error:"), pipeDesc, unsafe.Pointer(&errObj)) {
+	if !objc.Send[bool](archive, addSel, pipeDesc, unsafe.Pointer(&errObj)) {
 		return nil
 	}
 	tmp, err := os.CreateTemp("", "nsgo-mtl-archive-*.metallib")
@@ -1500,7 +1561,7 @@ func gpuNewPipeline(dev objc.ID, devGen uint64, p *driver.GPUPipelineDesc) (*gpu
 	if err != nil {
 		return nil, err
 	}
-	vsLib, err := gpuGetMetalLibrary(dev, devGen, compiled.vertexSource)
+	vsLib, err := gpuGetMetalLibrary(dev, devGen, compiled.vertexSource, p.PreciseMath)
 	if err != nil {
 		return nil, err
 	}
@@ -1521,7 +1582,7 @@ func gpuNewPipeline(dev objc.ID, devGen uint64, p *driver.GPUPipelineDesc) (*gpu
 		if compiled.sharedSource {
 			gp.fragment = vsLib.Send(sel("newFunctionWithName:"), NSString(compiled.fragmentEntry))
 		} else {
-			fsLib, err := gpuGetMetalLibrary(dev, devGen, compiled.fragmentSource)
+			fsLib, err := gpuGetMetalLibrary(dev, devGen, compiled.fragmentSource, p.PreciseMath)
 			if err != nil {
 				gp.release()
 				return nil, err
