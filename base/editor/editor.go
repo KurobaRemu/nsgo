@@ -679,13 +679,16 @@ func (e *ed) clearSink() {
 func (e *ed) run(c Command) {
 	s := e.st
 	move := func(extend bool, f func(p pos) pos) { s.moveBy(extend, f); e.moved() }
-	vert := func(extend bool, n int) {
-		s.move(extend, func(sel selection) selection { return s.vertical(sel, n) })
+	vert := func(extend bool, dir int) {
+		s.move(extend, func(sel selection) selection {
+			return s.vertical(verticalStart(sel, dir, extend), dir)
+		})
 		e.moved()
 	}
 	pageVert := func(extend bool, dir int) {
 		s.move(extend, func(sel selection) selection {
-			return s.vertical(sel, e.pageStep(s.disp.rowOf(sel.head), dir))
+			start := verticalStart(sel, dir, extend)
+			return s.vertical(start, e.pageStep(s.disp.rowOf(start.head), dir))
 		})
 		e.moved()
 	}

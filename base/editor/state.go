@@ -305,6 +305,19 @@ func (s *state) lineStart(p pos) pos {
 
 func (s *state) lineEnd(p pos) pos { return pos{p.line, len(s.line(p.line))} }
 
+// verticalStart returns the selection a vertical move in dir begins from.
+// Without extending, a non-empty selection collapses to the edge in the
+// direction of movement and drops the old head's goal.
+func verticalStart(sel selection, dir int, extend bool) selection {
+	if extend || sel.empty() {
+		return sel
+	}
+	if dir < 0 {
+		return caret(sel.start())
+	}
+	return caret(sel.end())
+}
+
 // vertical is p moved by n rows, at display column goal. Inserted block
 // widget rows (which replace no lines) are skipped in the direction of
 // motion; stepping onto a replacing block enters its first line when moving
