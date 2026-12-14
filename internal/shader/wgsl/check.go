@@ -749,33 +749,44 @@ func (c *checker) function(f *fnInfo) shaderir.Func {
 // returns reports whether stmts end on every path, as WGSL's behaviors
 // require of a function returning a value.
 func returns(stmts []stmt) bool {
-	if len(stmts) == 0 {
-		return false
-	}
-	switch s := stmts[len(stmts)-1].(type) {
-	case *returnStmt:
-		return true
-	case *branchStmt:
-		return s.kind == "discard"
-	case *block:
-		return returns(s.stmts)
-	case *ifStmt:
-		if s.els == nil || !returns(s.then.stmts) {
-			return false
-		}
-		return returns([]stmt{s.els})
-	case *switchStmt:
-		hasDefault := false
-		for _, cs := range s.cases {
-			hasDefault = hasDefault || cs.hasDefault
-			if !returns(cs.body.stmts) {
-				return false
+	for _, st := range stmts {
+		switch s := st.(type) {
+		case *returnStmt:
+			return true
+		case *branchStmt:
+			return s.kind == "discard"
+		case *block:
+			if returns(s.stmts) {
+				return true
+			}
+		case *ifStmt:
+			if s.els != nil && returns(s.then.stmts) && returns([]stmt{s.els}) {
+				return true
+			}
+		case *switchStmt:
+			hasDefault := false
+			allReturn := true
+			for _, cs := range s.cases {
+				hasDefault = hasDefault || cs.hasDefault
+				if !returns(cs.body.stmts) {
+					allReturn = false
+					break
+				}
+			}
+			if hasDefault && allReturn {
+				return true
+			}
+		case *loopStmt:
+			// A loop that never breaks ends only by returning.
+			if s.breakIf == nil && !hasBranch(s.body.stmts, "break", false) {
+				return true
+			}
+		case *forStmt:
+			// A for loop without a condition behaves like loop: only a break targeting it exits normally.
+			if s.cond == nil && !hasBranch(s.body.stmts, "break", false) {
+				return true
 			}
 		}
-		return hasDefault
-	case *loopStmt:
-		// A loop that never breaks ends only by returning.
-		return s.breakIf == nil && !hasBranch(s.body.stmts, "break", false)
 	}
 	return false
 }

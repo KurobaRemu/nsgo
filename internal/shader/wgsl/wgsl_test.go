@@ -282,3 +282,201 @@ fn shade(uv: vec2f) -> vec4f {
 		t.Errorf("simple shader emitted Privates struct")
 	}
 }
+
+func TestForLoopReturnAnalysis(t *testing.T) {
+	valid := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "condition-less for in helper returning inside if",
+			src: `
+fn firstAbove(x: u32) -> u32 {
+	for (var i = x; ; i++) {
+		if (i > 10u) {
+			return i;
+		}
+	}
+}
+fn shade(uv: vec2f) -> vec4f {
+	return vec4f(f32(firstAbove(u32(uv.x * 5.0))), 0.0, 0.0, 1.0);
+}`,
+		},
+		{
+			name: "condition-less for with empty header in shade",
+			src: `
+fn shade(uv: vec2f) -> vec4f {
+	var i = 0u;
+	for (;;) {
+		if (i > 2u) {
+			return vec4f(uv, 0.0, 1.0);
+		}
+		i++;
+	}
+}`,
+		},
+		{
+			name: "condition-less for with continue and update",
+			src: `
+fn firstEvenAbove(x: u32) -> u32 {
+	for (var i = x; ; i++) {
+		if (i % 2u != 0u) {
+			continue;
+		}
+		if (i > 10u) {
+			return i;
+		}
+	}
+}
+fn shade(uv: vec2f) -> vec4f {
+	return vec4f(f32(firstEvenAbove(1u)), 0.0, 0.0, 1.0);
+}`,
+		},
+		{
+			name: "nested break in inner loops and switch does not target outer for",
+			src: `
+fn search(x: u32) -> u32 {
+	for (var i = x; ; i++) {
+		for (var j = 0u; j < 4u; j++) {
+			if (j == 2u) { break; }
+		}
+		var k = 0u;
+		while (k < 2u) {
+			break;
+		}
+		loop {
+			break;
+		}
+		switch (i) {
+			case 0u: { break; }
+			default: {
+				if (i > 10u) { return i; }
+			}
+		}
+	}
+}
+fn shade(uv: vec2f) -> vec4f {
+	return vec4f(f32(search(0u)), 0.0, 0.0, 1.0);
+}`,
+		},
+		{
+			name: "condition-less for inside if-else branch",
+			src: `
+fn pick(x: u32) -> u32 {
+	if (x == 0u) {
+		return 0u;
+	} else {
+		for (var i = x; ; i++) {
+			if (i > 10u) { return i; }
+		}
+	}
+}
+fn shade(uv: vec2f) -> vec4f {
+	return vec4f(f32(pick(1u)), 0.0, 0.0, 1.0);
+}`,
+		},
+	}
+	for _, tc := range valid {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			p, err := wgsl.Compile(tc.src)
+			if err != nil {
+				t.Fatalf("Compile failed: %v", err)
+			}
+			for lang, out := range map[string]string{
+				"msl":  msl.Fragment(p.IR, "f"),
+				"glsl": glsl.Fragment(p.IR, "f", glsl.Options{Block: "U"}),
+				"hlsl": hlsl.Fragment(p.IR, "f", 0, 1),
+			} {
+				if strings.Contains(out, "?(") {
+					t.Errorf("%s has invalid output:\n%s", lang, out)
+				}
+			}
+		})
+	}
+
+	invalid := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "condition-less for with top-level break",
+			src: `
+fn f(x: u32) -> u32 {
+	for (var i = x; ; i++) {
+		if (i > 10u) { return i; }
+		break;
+	}
+}
+fn shade(uv: vec2f) -> vec4f { return vec4f(f32(f(0u))); }`,
+			want: "f does not return a value on every path",
+		},
+		{
+			name: "condition-less for with break inside if",
+			src: `
+fn f(x: u32) -> u32 {
+	for (var i = x; ; i++) {
+		if (i > 10u) { return i; }
+		if (i == 5u) { break; }
+	}
+}
+fn shade(uv: vec2f) -> vec4f { return vec4f(f32(f(0u))); }`,
+			want: "f does not return a value on every path",
+		},
+		{
+			name: "condition-less for with break inside else-if",
+			src: `
+fn f(x: u32) -> u32 {
+	for (var i = x; ; i++) {
+		if (i > 10u) { return i; } else if (i == 5u) { break; }
+	}
+}
+fn shade(uv: vec2f) -> vec4f { return vec4f(f32(f(0u))); }`,
+			want: "f does not return a value on every path",
+		},
+		{
+			name: "condition-less for with break inside block",
+			src: `
+fn f(x: u32) -> u32 {
+	for (var i = x; ; i++) {
+		{
+			if (i == 5u) { break; }
+		}
+		return i;
+	}
+}
+fn shade(uv: vec2f) -> vec4f { return vec4f(f32(f(0u))); }`,
+			want: "f does not return a value on every path",
+		},
+		{
+			name: "for with condition returning inside if",
+			src: `
+fn f(x: u32) -> u32 {
+	for (var i = x; i < 100u; i++) {
+		if (i > 10u) { return i; }
+	}
+}
+fn shade(uv: vec2f) -> vec4f { return vec4f(f32(f(0u))); }`,
+			want: "f does not return a value on every path",
+		},
+		{
+			name: "for with constant true condition still rejected",
+			src: `
+fn f(x: u32) -> u32 {
+	for (var i = x; true; i++) {
+		if (i > 10u) { return i; }
+	}
+}
+fn shade(uv: vec2f) -> vec4f { return vec4f(f32(f(0u))); }`,
+			want: "f does not return a value on every path",
+		},
+	}
+	for _, tc := range invalid {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			_, err := wgsl.Compile(tc.src)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("got %v, want error containing %q", err, tc.want)
+			}
+		})
+	}
+}

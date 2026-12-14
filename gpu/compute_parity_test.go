@@ -373,6 +373,113 @@ fn bump(@builtin(global_invocation_id) gid: vec3<u32>) {
 	})
 }
 
+// TestComputeUnconditionalForReturn verifies that a function ending in a
+// condition-less for loop that exits only via return compiles and executes
+// identically on both the software device and hardware compute backends (#4590).
+func TestComputeUnconditionalForReturn(t *testing.T) {
+	const src = `
+@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+@group(0) @binding(1) var<storage, read_write> evenData: array<u32>;
+
+fn firstAbove(x: u32) -> u32 {
+	for (var i = x; ; i++) {
+		if (i > 10u) {
+			return i;
+		}
+	}
+}
+
+fn firstEvenAbove(x: u32) -> u32 {
+	for (var i = x; ; i++) {
+		for (var j = 0u; j < 3u; j++) {
+			if (j == 1u) {
+				break;
+			}
+		}
+		switch (i) {
+			case 0u: { break; }
+			default: {}
+		}
+		if (i % 2u != 0u) {
+			continue;
+		}
+		if (i > 10u) {
+			return i;
+		}
+	}
+}
+
+@compute @workgroup_size(1)
+fn run(@builtin(global_invocation_id) id: vec3<u32>) {
+	let x = data[id.x];
+	data[id.x] = firstAbove(x);
+	evenData[id.x] = firstEvenAbove(x);
+}
+`
+	mod, err := gpu.CompileWGSL(src)
+	if err != nil {
+		t.Fatalf("gpu.CompileWGSL: %v", err)
+	}
+	inputs := []uint32{0, 5, 10, 11, 25}
+	wantFirst := []uint32{11, 11, 11, 11, 25}
+	wantEven := []uint32{12, 12, 12, 12, 26}
+
+	forEachComputeTarget(t, 1, 1, func(t *testing.T, ct computeTarget) {
+		dev := ct.dev
+		bufA, err := dev.CreateBuffer(nil, gpu.BufferDesc{
+			Usage: gpu.UsageStorage | gpu.UsageCopySrc | gpu.UsageCopyDst,
+			Data:  packUint32s(inputs...),
+		})
+		if err != nil {
+			t.Fatalf("CreateBuffer data: %v", err)
+		}
+		bufB, err := dev.CreateBuffer(nil, gpu.BufferDesc{
+			Usage: gpu.UsageStorage | gpu.UsageCopySrc | gpu.UsageCopyDst,
+			Size:  uint64(len(inputs) * 4),
+		})
+		if err != nil {
+			t.Fatalf("CreateBuffer evenData: %v", err)
+		}
+		layout, err := dev.CreateBindGroupLayout(nil, []gpu.BindGroupLayoutEntry{
+			{Binding: 0, Visibility: gpu.StageCompute, Type: gpu.BindingTypeStorageBuffer},
+			{Binding: 1, Visibility: gpu.StageCompute, Type: gpu.BindingTypeStorageBuffer},
+		})
+		if err != nil {
+			t.Fatalf("CreateBindGroupLayout: %v", err)
+		}
+		group, err := dev.CreateBindGroup(nil, layout, []gpu.BindGroupEntry{
+			{Binding: 0, Buffer: bufA},
+			{Binding: 1, Buffer: bufB},
+		})
+		if err != nil {
+			t.Fatalf("CreateBindGroup: %v", err)
+		}
+		pipe, err := dev.CreateComputePipeline(nil, gpu.ComputePipelineDesc{
+			Compute: gpu.ShaderStage{Module: mod, EntryPoint: "run"},
+			Layouts: []*gpu.BindGroupLayout{layout},
+		})
+		if err != nil {
+			t.Fatalf("CreateComputePipeline: %v", err)
+		}
+		enc := dev.BeginEncoder()
+		pass := enc.BeginComputePass()
+		pass.SetPipeline(pipe)
+		pass.SetBindGroup(0, group)
+		if err := pass.Dispatch(uint32(len(inputs)), 1, 1); err != nil {
+			t.Fatalf("Dispatch: %v", err)
+		}
+		pass.End()
+		ct.submit(t, enc)
+
+		if got := ct.readUint32s(t, bufA, len(inputs)); !slices.Equal(got, wantFirst) {
+			t.Errorf("%s firstAbove = %v, want %v", ct.name, got, wantFirst)
+		}
+		if got := ct.readUint32s(t, bufB, len(inputs)); !slices.Equal(got, wantEven) {
+			t.Errorf("%s firstEvenAbove = %v, want %v", ct.name, got, wantEven)
+		}
+	})
+}
+
 // BenchmarkComputeReduce1M sums a million u32 values on each compute device, timing the dispatch through its readback being ready.
 func BenchmarkComputeReduce1M(b *testing.B) {
 	benchmarkComputeTargets(b, func(b *testing.B, ct computeTarget) {

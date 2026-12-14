@@ -1301,3 +1301,20 @@ func TestTypeFromBinaryOpUntypedIntConsts(t *testing.T) {
 		}
 	}
 }
+
+func TestIsForeverLoop(t *testing.T) {
+	forever := forStmt(shaderir.Type{Main: shaderir.Int}, 2, 0, 0, shaderir.GreaterThanEqualOp, 1, block(nil, 0, returnStmt(localVariableExpr(0))))
+	if !forever.IsForeverLoop() {
+		t.Error("expected forever loop with unreferenced counter to be recognized")
+	}
+
+	usesCounter := forStmt(shaderir.Type{Main: shaderir.Int}, 2, 0, 0, shaderir.GreaterThanEqualOp, 1, block(nil, 0, returnStmt(localVariableExpr(2))))
+	if usesCounter.IsForeverLoop() {
+		t.Error("expected loop referencing its counter variable not to be treated as forever loop")
+	}
+
+	counted := forStmt(shaderir.Type{Main: shaderir.Int}, 2, 0, 10, shaderir.LessThanOp, 1, block(nil, 0, returnStmt(localVariableExpr(0))))
+	if counted.IsForeverLoop() {
+		t.Error("expected counted loop not to be treated as forever loop")
+	}
+}

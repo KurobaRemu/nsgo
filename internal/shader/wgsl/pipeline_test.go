@@ -3058,3 +3058,166 @@ fn run(@builtin(global_invocation_id) id: vec3<u32>) {
 		}
 	})
 }
+
+func TestPipelineForLoopReturnAnalysis(t *testing.T) {
+	// Issue #4590 reproducer: compute helper ending in a condition-less for loop.
+	const computeSrc = `
+@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+fn firstAbove(x: u32) -> u32 {
+	for (var i = x; ; i++) {
+		if (i > 10u) {
+			return i;
+		}
+	}
+}
+@compute @workgroup_size(1)
+fn run(@builtin(global_invocation_id) id: vec3<u32>) {
+	data[id.x] = firstAbove(data[id.x]);
+}
+`
+	cProg, err := wgsl.CompilePipeline(computeSrc)
+	if err != nil {
+		t.Fatalf("CompilePipeline(compute firstAbove): %v", err)
+	}
+	cMSL, err := msl.CompilePipeline(cProg.IR)
+	if err != nil {
+		t.Fatalf("msl.CompilePipeline(compute firstAbove): %v", err)
+	}
+	if !strings.Contains(cMSL.Source, "for (;;) {") {
+		t.Errorf("MSL missing unconditional for (;;):\n%s", cMSL.Source)
+	}
+	cGLSL, err := glsl.CompilePipeline(cProg.IR, glsl.GLSLVersion430)
+	if err != nil {
+		t.Fatalf("glsl.CompilePipeline(compute firstAbove): %v", err)
+	}
+	if !strings.Contains(cGLSL.ComputeSource, "for (;;) {") {
+		t.Errorf("GLSL missing unconditional for (;;):\n%s", cGLSL.ComputeSource)
+	}
+	cHLSL, err := hlsl.CompilePipeline(cProg.IR)
+	if err != nil {
+		t.Fatalf("hlsl.CompilePipeline(compute firstAbove): %v", err)
+	}
+	if !strings.Contains(cHLSL.ComputeSource, "for (;;) {") {
+		t.Errorf("HLSL missing unconditional for (;;):\n%s", cHLSL.ComputeSource)
+	}
+	emittedWGSL, err := irwgsl.CompilePipeline(cProg.IR)
+	if err != nil {
+		t.Fatalf("irwgsl.CompilePipeline(compute firstAbove): %v", err)
+	}
+	if !strings.Contains(emittedWGSL, "loop {") {
+		t.Errorf("WGSL missing unconditional loop:\n%s", emittedWGSL)
+	}
+	if _, err := wgsl.CompilePipeline(emittedWGSL); err != nil {
+		t.Fatalf("round-tripped WGSL does not compile: %v\n%s", err, emittedWGSL)
+	}
+
+	// Render pipeline: @vertex and @fragment entry points ending in condition-less for loops,
+	// including nested breaks in inner loop/switch.
+	const renderSrc = `
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+	for (var i = idx; ; i++) {
+		switch (i) {
+			case 0u: { break; }
+			default: {
+				if (i > 2u) {
+					return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+				}
+			}
+		}
+	}
+}
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+	for (var i = 0u; ; i++) {
+		for (var j = 0u; j < 2u; j++) {
+			if (j == 1u) { break; }
+		}
+		if (i > 3u) {
+			return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+		}
+	}
+}
+`
+	rProg, err := wgsl.CompilePipeline(renderSrc)
+	if err != nil {
+		t.Fatalf("CompilePipeline(render): %v", err)
+	}
+	emittedRender, err := irwgsl.CompilePipeline(rProg.IR)
+	if err != nil {
+		t.Fatalf("irwgsl.CompilePipeline(render): %v", err)
+	}
+	if _, err := wgsl.CompilePipeline(emittedRender); err != nil {
+		t.Fatalf("round-tripped render WGSL does not compile: %v\n%s", err, emittedRender)
+	}
+
+	// Negative pipeline cases must still be rejected.
+	invalid := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "compute helper with break",
+			src: `
+@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+fn f(x: u32) -> u32 {
+	for (var i = x; ; i++) {
+		if (i > 10u) { return i; }
+		if (i == 5u) { break; }
+	}
+}
+@compute @workgroup_size(1)
+fn run(@builtin(global_invocation_id) id: vec3<u32>) {
+	data[id.x] = f(data[id.x]);
+}`,
+			want: "f does not return a value on every path",
+		},
+		{
+			name: "compute helper with condition",
+			src: `
+@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+fn f(x: u32) -> u32 {
+	for (var i = x; i < 20u; i++) {
+		if (i > 10u) { return i; }
+	}
+}
+@compute @workgroup_size(1)
+fn run(@builtin(global_invocation_id) id: vec3<u32>) {
+	data[id.x] = f(data[id.x]);
+}`,
+			want: "f does not return a value on every path",
+		},
+		{
+			name: "vertex entry with break",
+			src: `
+@vertex
+fn vs_main() -> @builtin(position) vec4<f32> {
+	for (var i = 0u; ; i++) {
+		if (i > 2u) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+		break;
+	}
+}`,
+			want: "vs_main does not return a value on every path",
+		},
+		{
+			name: "fragment entry with condition",
+			src: `
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+	for (var i = 0u; i < 5u; i++) {
+		if (i > 2u) { return vec4<f32>(1.0); }
+	}
+}`,
+			want: "fs_main does not return a value on every path",
+		},
+	}
+	for _, tc := range invalid {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			_, err := wgsl.CompilePipeline(tc.src)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("got %v, want error containing %q", err, tc.want)
+			}
+		})
+	}
+}

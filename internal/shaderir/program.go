@@ -146,6 +146,73 @@ type Stmt struct {
 	InitIndex   int
 }
 
+// IsForeverLoop reports whether s is a For loop encoding an unconditional loop
+// (init=0, end=0, op=>=, delta=1, counter unreferenced in body), as emitted by
+// the WGSL front end for loop, while, and non-canonical for statements.
+func (s *Stmt) IsForeverLoop() bool {
+	if s.Type != For || s.ForVarType.Main != Int || s.ForOp != GreaterThanEqualOp || len(s.Blocks) != 1 {
+		return false
+	}
+	if !constIntEquals(s.ForDelta, 1) {
+		return false
+	}
+	if len(s.Exprs) >= 2 {
+		if s.Exprs[0].Type != NumberExpr || s.Exprs[1].Type != NumberExpr ||
+			!constIntEquals(s.Exprs[0].Const, 0) || !constIntEquals(s.Exprs[1].Const, 0) {
+			return false
+		}
+	} else if !constIntEquals(s.ForInit, 0) || !constIntEquals(s.ForEnd, 0) {
+		return false
+	}
+	return !blockUsesLocal(s.Blocks[0], s.ForVarIndex)
+}
+
+func constIntEquals(v constant.Value, want int64) bool {
+	if v == nil || v.Kind() != constant.Int {
+		return false
+	}
+	n, ok := constant.Int64Val(v)
+	return ok && n == want
+}
+
+func blockUsesLocal(b *Block, idx int) bool {
+	if b == nil {
+		return false
+	}
+	for i := range b.Stmts {
+		st := &b.Stmts[i]
+		if st.Type == Init && st.InitIndex == idx {
+			return true
+		}
+		if st.Type == For && st.ForVarIndex == idx {
+			return true
+		}
+		for j := range st.Exprs {
+			if exprUsesLocal(&st.Exprs[j], idx) {
+				return true
+			}
+		}
+		for _, sub := range st.Blocks {
+			if blockUsesLocal(sub, idx) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func exprUsesLocal(e *Expr, idx int) bool {
+	if e.Type == LocalVariable && e.Index == idx {
+		return true
+	}
+	for i := range e.Exprs {
+		if exprUsesLocal(&e.Exprs[i], idx) {
+			return true
+		}
+	}
+	return false
+}
+
 type StmtType int
 
 const (

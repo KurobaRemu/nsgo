@@ -637,6 +637,12 @@ func (c *compileContext) block(p *shaderir.Program, topBlock, block *shaderir.Bl
 			}
 			lines = append(lines, fmt.Sprintf("%s}", idt))
 		case shaderir.For:
+			if s.IsForeverLoop() {
+				lines = append(lines, fmt.Sprintf("%sfor (;;) {", idt))
+				lines = append(lines, c.block(p, topBlock, s.Blocks[0], level+1)...)
+				lines = append(lines, fmt.Sprintf("%s}", idt))
+				break
+			}
 			v := c.localVariableName(p, topBlock, s.ForVarIndex)
 			var delta string
 			switch val, _ := constant.Float64Val(s.ForDelta); val {

@@ -517,6 +517,12 @@ func (w *writer) emitBlock(top, b *shaderir.Block, level int, stage string, fn *
 			}
 			lines = append(lines, indent+"}")
 		case shaderir.For:
+			if s.IsForeverLoop() {
+				lines = append(lines, indent+"loop {")
+				lines = append(lines, w.emitBlock(top, s.Blocks[0], level+1, stage, fn)...)
+				lines = append(lines, indent+"}")
+				break
+			}
 			v := w.localName(stage, s.ForVarIndex)
 			var initStr, endStr string
 			if len(s.Exprs) >= 2 {
