@@ -33,6 +33,7 @@
 package nsgotest
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"io"
@@ -69,6 +70,15 @@ func Size(width, height driver.Points) Option {
 // earlier run; it starts empty otherwise.
 func Storage(entries map[string]string) Option {
 	return func(a *App) { a.store = core.NewStore(seed(entries)) }
+}
+
+// AssetReader replaces the bundled asset reader used by core.Scope.ReadAsset and
+// core.Scope.ReadAssetWith in headless tests. The function receives the validated
+// slash-separated resource path and a progress callback (nil when the caller did
+// not pass OnProgress), and may call progress incrementally before returning the
+// asset's bytes or an error (fs.ErrNotExist becomes core.ErrAssetNotFound).
+func AssetReader(read func(ctx context.Context, path string, progress func(loaded, total int64)) ([]byte, error)) Option {
+	return func(a *App) { a.readAsset = read }
 }
 
 // Clock runs the app on c instead of a new ManualClock, for a test that shares one clock with code of its own: App.Clock is c, and the app's timers and frames run as c moves. c must not be nil. Under Measure the app runs on the system's clock instead.
@@ -628,6 +638,7 @@ type App struct {
 	// Secrets is the app's secure store, in memory: what Scope.Secrets keeps, by item, for a test to read or change, so no test touches the machine's keychain, also on a target. seedSecrets are what the Secrets option starts it with.
 	Secrets     *core.MemorySecrets
 	seedSecrets map[string]string
+	readAsset   func(context.Context, string, func(loaded, total int64)) ([]byte, error)
 	// cloud is the app's isolated in-memory cloud store for package cloud; cloudInit is what CloudAvailable sets before Start.
 	cloud     *memoryCloudStore
 	cloudInit *bool
@@ -976,6 +987,15 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 		pinned := a.userDirs
 		userDirFn = func(d core.StandardDir) string { return pinned[d] }
 	}
+	readAsset := assetReader()
+	readAssetProgress := assetReaderProgress()
+	if a.readAsset != nil {
+		custom := a.readAsset
+		readAsset = func(ctx context.Context, path string) ([]byte, error) {
+			return custom(ctx, path, nil)
+		}
+		readAssetProgress = custom
+	}
 	a.dataDir = data
 	a.root = core.NewRoot(core.RootOptions{
 		// Tests check that each commit sends all that changed; a running app the automation follows lays each commit out once, as its users' does.
@@ -995,9 +1015,10 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 			a.frameWanted = true
 			a.mu.Unlock()
 		},
-		Storage:   a.store,
-		ReadAsset: assetReader(),
-		DataDir:   data, CacheDir: cache, LogsDir: logs,
+		Storage:           a.store,
+		ReadAsset:         readAsset,
+		ReadAssetProgress: readAssetProgress,
+		DataDir:           data, CacheDir: cache, LogsDir: logs,
 		UserDir:      userDirFn,
 		Secrets:      a.Secrets,
 		Cloud:        a.cloud,

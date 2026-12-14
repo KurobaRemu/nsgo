@@ -163,7 +163,7 @@ var exempt = map[string][]string{
 	"engine configuration reserved for unrestricted Go scopes":                                 {"SetSoundLimits"},
 	"app media controls outside a view":                                                        {"ClearNowPlaying", "OnMediaCommand"},
 	"stopping what the code's own requests started, which asked the gate":                      {"StopSpeaking"},
-	"bundled resources provided by the app to trusted Go code":                                 {"ReadAsset"},
+	"bundled resources provided by the app to trusted Go code":                                 {"ReadAsset", "ReadAssetWith"},
 	"capturing the surface, which an owner held to Access or confined is refused outright":     {"Capture"},
 	"rendering a drawing to pixels; any image URIs it draws are refused by the owner's Access": {"RenderDrawing"},
 }

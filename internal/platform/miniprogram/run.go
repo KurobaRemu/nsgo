@@ -40,10 +40,11 @@ func Run(app engine.App, opts Options) {
 	updater := s.initUpdates(opts)
 	s.engine = engine.Start(s, app, engine.Options{
 		Size: size, Environment: s.env, Appearance: opts.Appearance,
-		Updater:   updater,
-		Storage:   engine.NewStorage(&storage{api: s.api, prefix: "nsgo:" + id + ":"}),
-		Secrets:   s.secretsStore(),
-		ReadAsset: reader.read,
+		Updater:           updater,
+		Storage:           engine.NewStorage(&storage{api: s.api, prefix: "nsgo:" + id + ":"}),
+		Secrets:           s.secretsStore(),
+		ReadAsset:         reader.read,
+		ReadAssetProgress: reader.readProgress,
 	})
 	if len(opts.Fonts) > 0 {
 		go s.registerFonts(opts.Fonts, reader.read)

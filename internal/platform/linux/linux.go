@@ -623,14 +623,15 @@ func newWindow(opts Options, embedded bool) *window {
 // startEngine starts app's engine at size.
 func (w *window) startEngine(app engine.App, opts Options, size driver.Size) {
 	eopts := engine.Options{
-		ReadAsset:      imageload.ReadAsset,
-		Updater:        opts.Updates.State(false),
-		Size:           size,
-		Environment:    w.env,
-		NetworkWatcher: networkWatcher{},
-		EnvProbe:       linuxEnvProbe{appID: w.appID},
-		Appearance:     opts.Appearance,
-		Host:           opts.Host,
+		ReadAsset:         imageload.ReadAsset,
+		ReadAssetProgress: imageload.ReadAssetProgress,
+		Updater:           opts.Updates.State(false),
+		Size:              size,
+		Environment:       w.env,
+		NetworkWatcher:    networkWatcher{},
+		EnvProbe:          linuxEnvProbe{appID: w.appID},
+		Appearance:        opts.Appearance,
+		Host:              opts.Host,
 		// The app's own window takes its global shortcuts; a host's widget leaves them to the host.
 		HotKeys:      !w.embedded,
 		Tray:         !w.embedded,

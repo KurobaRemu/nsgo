@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io/fs"
@@ -129,5 +130,91 @@ func TestReadAssetFileAndResolveAssetPathConfinement(t *testing.T) {
 		if p, err := ResolveAssetPath(root, badURI); err == nil {
 			t.Errorf("ResolveAssetPath(%q) = %q, nil; want error", badURI, p)
 		}
+	}
+}
+
+func TestReadAssetFileProgress(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("no local filesystem on js")
+	}
+	root := t.TempDir()
+	bigSize := assetReadChunk*2 + 1234
+	big := bytes.Repeat([]byte("a"), bigSize)
+	if err := os.WriteFile(filepath.Join(root, "big.bin"), big, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "small.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "empty.bin"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	type sample struct{ loaded, total int64 }
+
+	// Multi-chunk file reports monotonic incremental progress ending at (bigSize, bigSize).
+	var got []sample
+	data, err := ReadAssetFileProgress(context.Background(), root, "big.bin", func(loaded, total int64) {
+		got = append(got, sample{loaded, total})
+	})
+	if err != nil || len(data) != bigSize {
+		t.Fatalf("ReadAssetFileProgress(big.bin) len=%d, err=%v", len(data), err)
+	}
+	if len(got) < 3 {
+		t.Fatalf("big.bin reported %d progress updates, want >= 3: %v", len(got), got)
+	}
+	var prev int64
+	for _, s := range got {
+		if s.loaded <= prev || s.total != int64(bigSize) {
+			t.Fatalf("non-monotonic or wrong total in %v", got)
+		}
+		prev = s.loaded
+	}
+	if last := got[len(got)-1]; last.loaded != int64(bigSize) || last.total != int64(bigSize) {
+		t.Fatalf("last progress = %v, want (%d, %d)", last, bigSize, bigSize)
+	}
+
+	// Small file reports once with loaded == total.
+	got = nil
+	data, err = ReadAssetFileProgress(context.Background(), root, "small.txt", func(loaded, total int64) {
+		got = append(got, sample{loaded, total})
+	})
+	if err != nil || string(data) != "hello" {
+		t.Fatalf("small.txt = %q, %v", data, err)
+	}
+	if len(got) != 1 || got[0] != (sample{5, 5}) {
+		t.Fatalf("small.txt progress = %v, want [{5 5}]", got)
+	}
+
+	// Empty 0-byte file reports (0, 0) once.
+	got = nil
+	data, err = ReadAssetFileProgress(context.Background(), root, "empty.bin", func(loaded, total int64) {
+		got = append(got, sample{loaded, total})
+	})
+	if err != nil || len(data) != 0 {
+		t.Fatalf("empty.bin = %q, %v", data, err)
+	}
+	if len(got) != 1 || got[0] != (sample{0, 0}) {
+		t.Fatalf("empty.bin progress = %v, want [{0 0}]", got)
+	}
+
+	// Missing file reports no progress.
+	got = nil
+	if _, err := ReadAssetFileProgress(context.Background(), root, "nope.bin", func(loaded, total int64) {
+		got = append(got, sample{loaded, total})
+	}); !errors.Is(err, fs.ErrNotExist) || len(got) != 0 {
+		t.Fatalf("nope.bin err=%v, progress=%v", err, got)
+	}
+
+	// Unknown total stream reports (loaded, 0) then final (len, len).
+	got = nil
+	data, err = readAssetContext(context.Background(), bytes.NewReader([]byte("stream")), 0, func(loaded, total int64) {
+		got = append(got, sample{loaded, total})
+	})
+	if err != nil || string(data) != "stream" {
+		t.Fatalf("readAssetContext = %q, %v", data, err)
+	}
+	if len(got) != 2 || got[0] != (sample{6, 0}) || got[1] != (sample{6, 6}) {
+		t.Fatalf("unknown total progress = %v, want [{6 0} {6 6}]", got)
 	}
 }

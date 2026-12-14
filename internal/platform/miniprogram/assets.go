@@ -63,6 +63,17 @@ func (r *assetReader) read(ctx context.Context, p string) ([]byte, error) {
 	return nil, fs.ErrNotExist
 }
 
+// readProgress answers engine.Options.ReadAssetProgress: readFile delivers the
+// whole file as one ArrayBuffer, so progress is reported once on completion.
+func (r *assetReader) readProgress(ctx context.Context, p string, progress func(loaded, total int64)) ([]byte, error) {
+	data, err := r.read(ctx, p)
+	if err == nil && progress != nil && ctx.Err() == nil {
+		n := int64(len(data))
+		progress(n, n)
+	}
+	return data, err
+}
+
 type readResult struct {
 	data []byte
 	err  error

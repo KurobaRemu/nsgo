@@ -31,6 +31,7 @@ type assetReads struct {
 
 type assetRead struct {
 	done   chan struct{}
+	notify chan struct{}
 	chunks [][]byte
 	size   int
 	err    error
@@ -40,6 +41,12 @@ type assetRead struct {
 // its chunks without copying them. The caller joins them off the engine
 // and pipe goroutines once the end arrives.
 func (s *surface) readAsset(ctx context.Context, path string) ([]byte, error) {
+	return s.readAssetProgress(ctx, path, nil)
+}
+
+// readAssetProgress puts the APK read on Java's worker and reports cumulative
+// bytes loaded as 64 KiB chunks arrive, followed by a final completion update.
+func (s *surface) readAssetProgress(ctx context.Context, path string, progress func(loaded, total int64)) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -55,6 +62,9 @@ func (s *surface) readAsset(ctx context.Context, path string) ([]byte, error) {
 	a.next++
 	id := a.next
 	r := &assetRead{done: make(chan struct{})}
+	if progress != nil {
+		r.notify = make(chan struct{}, 1)
+	}
 	a.pending[id] = r
 	a.mu.Unlock()
 	defer func() {
@@ -71,19 +81,34 @@ func (s *surface) readAsset(ctx context.Context, path string) ([]byte, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-r.done:
-		if r.err != nil {
-			return nil, r.err
+	var reported int
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-r.notify:
+			a.mu.Lock()
+			size := r.size
+			a.mu.Unlock()
+			if size > reported && ctx.Err() == nil {
+				reported = size
+				progress(int64(size), 0)
+			}
+		case <-r.done:
+			if r.err != nil {
+				return nil, r.err
+			}
+			data := make([]byte, r.size)
+			offset := 0
+			for _, chunk := range r.chunks {
+				offset += copy(data[offset:], chunk)
+			}
+			if progress != nil && ctx.Err() == nil {
+				n := int64(len(data))
+				progress(n, n)
+			}
+			return data, nil
 		}
-		data := make([]byte, r.size)
-		offset := 0
-		for _, chunk := range r.chunks {
-			offset += copy(data[offset:], chunk)
-		}
-		return data, nil
 	}
 }
 
@@ -98,6 +123,12 @@ func (a *assetReads) reply(reply *reader) {
 	if status == assetChunk {
 		r.chunks = append(r.chunks, reply.buf)
 		r.size += len(reply.buf)
+		if r.notify != nil {
+			select {
+			case r.notify <- struct{}{}:
+			default:
+			}
+		}
 		return
 	}
 	switch status {

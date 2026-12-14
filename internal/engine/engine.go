@@ -303,6 +303,8 @@ type Options struct {
 	Secrets driver.SecretStore
 	// ReadAsset supplies core's bundled file reader.
 	ReadAsset func(context.Context, string) ([]byte, error)
+	// ReadAssetProgress supplies core's progress-reporting bundled file reader.
+	ReadAssetProgress func(context.Context, string, func(loaded, total int64)) ([]byte, error)
 	// DataDir, CacheDir and LogsDir are the app's directories, made when the engine starts; "" where the target has none.
 	DataDir, CacheDir, LogsDir string
 	// UserDir answers core.Scope.UserDir; nil where the target has no folders of the user's. Desktops pass SystemUserDir.
@@ -895,18 +897,19 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 				})
 			}
 		},
-		Storage:      opts.Storage,
-		Secrets:      opts.Secrets,
-		ReadAsset:    opts.ReadAsset,
-		DataDir:      opts.DataDir,
-		CacheDir:     opts.CacheDir,
-		LogsDir:      opts.LogsDir,
-		UserDir:      opts.UserDir,
-		Host:         opts.Host.Channel,
-		Windows:      opts.Windows,
-		PlatformMain: opts.PlatformMain,
-		HotKeys:      opts.HotKeys,
-		Tray:         opts.Tray,
+		Storage:           opts.Storage,
+		Secrets:           opts.Secrets,
+		ReadAsset:         opts.ReadAsset,
+		ReadAssetProgress: opts.ReadAssetProgress,
+		DataDir:           opts.DataDir,
+		CacheDir:          opts.CacheDir,
+		LogsDir:           opts.LogsDir,
+		UserDir:           opts.UserDir,
+		Host:              opts.Host.Channel,
+		Windows:           opts.Windows,
+		PlatformMain:      opts.PlatformMain,
+		HotKeys:           opts.HotKeys,
+		Tray:              opts.Tray,
 		Updater: core.UpdaterState{Managed: core.UpdaterManaged(opts.Updater.Managed), Store: opts.Updater.Store,
 			NativePreferences: opts.Updater.NativePreferences, AutomaticChecks: opts.Updater.AutomaticChecks,
 			AutomaticDownloads: opts.Updater.AutomaticDownloads, Channel: opts.Updater.Channel, Available: opts.Updater.Available, Notes: opts.Updater.Notes,

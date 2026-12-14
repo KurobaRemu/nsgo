@@ -578,6 +578,12 @@ func TestAssetURIConfinement(t *testing.T) {
 	if got, err := ReadAsset(context.Background(), "ok.png"); err != nil || string(got) != "ok-asset" {
 		t.Fatalf("ReadAsset(ok.png) = %q, %v; want ok-asset", got, err)
 	}
+	var gotLoaded, gotTotal int64
+	if got, err := ReadAssetProgress(context.Background(), "ok.png", func(loaded, total int64) {
+		gotLoaded, gotTotal = loaded, total
+	}); err != nil || string(got) != "ok-asset" || gotLoaded != 8 || gotTotal != 8 {
+		t.Fatalf("ReadAssetProgress(ok.png) = %q, %v, progress=(%d, %d); want ok-asset (8, 8)", got, err, gotLoaded, gotTotal)
+	}
 	badPaths := []string{"../secret", "/../../secret", "/ok.png", `..\secret`}
 	if hasSymlinks {
 		badPaths = append(badPaths, "escape.png", "escape_dir/secret")

@@ -1148,17 +1148,18 @@ var classRegistered bool
 // startEngine starts app's engine at size.
 func (w *window) startEngine(app engine.App, opts Options, size driver.Size) {
 	eopts := engine.Options{
-		ReadAsset:      imageload.ReadAsset,
-		Updater:        winSparkleStatus(),
-		Size:           size,
-		Environment:    w.env,
-		NetworkWatcher: networkWatcher{},
-		EnvProbe:       winEnvProbe{},
-		Appearance:     opts.Appearance,
-		Host:           opts.Host,
-		Tray:           !w.embedded,
-		Secrets:        credentials{},
-		PlatformMain:   opts.PlatformMain,
+		ReadAsset:         imageload.ReadAsset,
+		ReadAssetProgress: imageload.ReadAssetProgress,
+		Updater:           winSparkleStatus(),
+		Size:              size,
+		Environment:       w.env,
+		NetworkWatcher:    networkWatcher{},
+		EnvProbe:          winEnvProbe{},
+		Appearance:        opts.Appearance,
+		Host:              opts.Host,
+		Tray:              !w.embedded,
+		Secrets:           credentials{},
+		PlatformMain:      opts.PlatformMain,
 	}
 	if opts.Hidden || opts.PlatformMain {
 		eopts.Windows = &engine.WindowOptions{Title: opts.Title, Width: opts.Width, Height: opts.Height,

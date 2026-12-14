@@ -130,9 +130,9 @@ tvOS has no `UIImagePickerController`; `CanTakePhoto` is false and `TakePhoto` a
 
 ## Bundled assets
 
-NSH serves bundled assets through `fetch`. NSGo's `Scope.ReadAsset` resolves an `asset:` URL inside the app's `resources/` directory and gives Go apps the bytes through a scope callback. The platform reads on a worker goroutine and the callback runs on the engine while its owner is active. Missing files report `ErrAssetNotFound`. A host without a reader reports `ErrAssetsUnavailable`.
+NSH serves bundled assets through `fetch`. NSGo's `Scope.ReadAsset` and `Scope.ReadAssetWith` resolve an `asset:` URL inside the app's `resources/` directory and give Go apps the bytes (and optional `ReadAssetOptions.OnProgress` byte counts, `total == 0` when unknown) through scope callbacks. The platform reads on a worker goroutine and callbacks run on the engine while the requesting owner is active; on success `OnProgress` runs at least once at completion before `done`. Missing files report `ErrAssetNotFound`. A host without a reader reports `ErrAssetsUnavailable`.
 
-Apple reads from bundle resources and Windows and Linux read beside the executable. Android's runtime opens the asset with `AssetManager` and sends 64 KiB chunks from a worker. The web fetches the packaged resource name from the app's asset manifest. HarmonyOS fetches from the page's packaged `resources/` directory. Headless tests use the project's resource directory.
+Apple reads from bundle resources and Windows and Linux read beside the executable, reporting chunk progress through `driver.ReadAssetFileProgress`. Android's runtime opens the asset with `AssetManager` and sends 64 KiB chunks from a worker, reporting chunk progress as they arrive. The web and HarmonyOS stream `fetch` `ReadableStream` chunks (using `Content-Length` when uncompressed and known, falling back to `arrayBuffer` when no stream body is exposed). Mini programs read through `FileSystemManager.readFile` and report completion once. Headless tests use the project's resource directory or `nsgotest.AssetReader`.
 
 ## Files
 

@@ -192,7 +192,7 @@ func (lf LocalFile) PeekHeader(buf []byte) ([]byte, error) {
 // without storing the bytes in imageload's in-memory LRU cache.
 func (lf LocalFile) Read(ctx context.Context, progress Progress) ([]byte, error) {
 	if lf.assetRel != "" {
-		data, err := readResource(ctx, lf.assetRel)
+		data, err := readResource(ctx, lf.assetRel, nil)
 		if err == nil && progress != nil && len(data) > 0 {
 			progress(int64(len(data)), int64(len(data)))
 		}

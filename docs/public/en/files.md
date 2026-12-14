@@ -32,7 +32,7 @@ Tests answer pickers in place of the system UI, through `app.PickImages`, `app.P
 
 ### Bundled assets
 
-Files under `resources/` ship with the app. Read one with `cx.ReadAsset("asset:maps/level.bin", done)`; a missing file gives `core.ErrAssetNotFound`.
+Files under `resources/` ship with the app. Read one with `cx.ReadAsset("asset:maps/level.bin", done)`; a missing file gives `core.ErrAssetNotFound`. Use `cx.ReadAssetWith` with `core.ReadAssetOptions{OnProgress: ...}` to receive loaded and total bytes (`0` when unknown) on the engine goroutine as large assets arrive, with a completion update before `done`. In headless tests, `nsgotest.AssetReader` simulates bundled asset reads and chunked progress.
 
 Dotfiles and files that look like credentials, such as `*.pem` or `credentials.json`, are refused when packaging. List a safe one explicitly:
 

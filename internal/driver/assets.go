@@ -68,6 +68,13 @@ func ResolveAssetPath(root, uri string) (string, error) {
 
 // ReadAssetFile reads a regular resource file without following symlinks outside root.
 func ReadAssetFile(ctx context.Context, root, name string) ([]byte, error) {
+	return ReadAssetFileProgress(ctx, root, name, nil)
+}
+
+// ReadAssetFileProgress reads a regular resource file without following symlinks
+// outside root, calling progress (when non-nil) as chunks are read with the
+// cumulative bytes loaded and the file's total size.
+func ReadAssetFileProgress(ctx context.Context, root, name string, progress func(loaded, total int64)) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -91,15 +98,16 @@ func ReadAssetFile(ctx context.Context, root, name string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("asset %q is not a regular file", name)
 	}
-	return readAssetContext(ctx, f, info.Size())
+	return readAssetContext(ctx, f, info.Size(), progress)
 }
 
-func readAssetContext(ctx context.Context, r io.Reader, total int64) ([]byte, error) {
+func readAssetContext(ctx context.Context, r io.Reader, total int64, progress func(loaded, total int64)) ([]byte, error) {
 	initCap := int64(32 << 10)
 	if total > 0 {
 		initCap = min(total, assetReadMaxInitCap-1) + 1
 	}
 	buf := make([]byte, 0, initCap)
+	var reported bool
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -113,7 +121,18 @@ func readAssetContext(ctx context.Context, r io.Reader, total int64) ([]byte, er
 		if cerr := ctx.Err(); cerr != nil {
 			return nil, cerr
 		}
+		if n > 0 && progress != nil {
+			t := max(total, int64(0))
+			if t > 0 && int64(len(buf)) > t {
+				t = 0
+			}
+			progress(int64(len(buf)), t)
+			reported = true
+		}
 		if errors.Is(err, io.EOF) {
+			if progress != nil && (!reported || int64(len(buf)) != total) {
+				progress(int64(len(buf)), int64(len(buf)))
+			}
 			if len(buf) == 0 {
 				return []byte{}, nil
 			}

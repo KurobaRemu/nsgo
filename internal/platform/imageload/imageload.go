@@ -43,16 +43,22 @@ var ResourceRoot = func() string {
 
 // ReadResource reads one of the app's resources by its slash-separated
 // path, as "asset:" sources do.
-func ReadResource(path string) ([]byte, error) { return readResource(context.Background(), path) }
+func ReadResource(path string) ([]byte, error) { return readResource(context.Background(), path, nil) }
 
 // ReadAsset reads the app's bundled file from its native resource directory.
 func ReadAsset(ctx context.Context, path string) ([]byte, error) {
-	return readResource(ctx, path)
+	return readResource(ctx, path, nil)
+}
+
+// ReadAssetProgress reads the app's bundled file from its native resource
+// directory, calling progress (when non-nil) as chunks are read.
+func ReadAssetProgress(ctx context.Context, path string, progress func(loaded, total int64)) ([]byte, error) {
+	return readResource(ctx, path, progress)
 }
 
 // readResource reads one of the app's resources by its slash-separated
 // path, confining reads to ResourceRoot (or the APK's assets on Android).
-func readResource(ctx context.Context, path string) ([]byte, error) {
+func readResource(ctx context.Context, path string, progress func(loaded, total int64)) ([]byte, error) {
 	if !driver.ValidAssetPath(path) {
 		return nil, fmt.Errorf("imageload: invalid asset path %q", path)
 	}
@@ -60,9 +66,14 @@ func readResource(ctx context.Context, path string) ([]byte, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return readAPKAsset(path)
+		data, err := readAPKAsset(path)
+		if err == nil && progress != nil && ctx.Err() == nil {
+			n := int64(len(data))
+			progress(n, n)
+		}
+		return data, err
 	}
-	return driver.ReadAssetFile(ctx, ResourceRoot, path)
+	return driver.ReadAssetFileProgress(ctx, ResourceRoot, path, progress)
 }
 
 // CacheBytes is the default byte budget of the in-memory encoded image cache.
@@ -291,7 +302,7 @@ func loadChecked(ctx context.Context, uri string, check func(string) error, prog
 		if err != nil {
 			return nil, err
 		}
-		return readResource(ctx, rel)
+		return readResource(ctx, rel, nil)
 	case driver.HasSchemePrefix(uri, "http"), driver.HasSchemePrefix(uri, "https"):
 		canon, err := driver.CanonicalHTTPURL(uri)
 		if err != nil {
@@ -477,7 +488,7 @@ func fetch(ctx context.Context, uri string, progress Progress) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		return readResource(ctx, rel)
+		return readResource(ctx, rel, nil)
 	case driver.HasSchemePrefix(uri, "file"):
 		u, err := url.Parse(uri)
 		if err != nil {

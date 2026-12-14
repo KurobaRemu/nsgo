@@ -990,7 +990,7 @@ func (s *surface) startEngine(app engine.App, size driver.Size, g driver.Geometr
 	initialEnv := s.env
 	s.envMu.Unlock()
 	eopts := engine.Options{Updater: updateConfig.State(false), Size: size, Geometry: g, Environment: initialEnv, Appearance: opts.Appearance,
-		Host: s.hostOptions(), Secrets: keystore{s}, ReadAsset: s.readAsset}
+		Host: s.hostOptions(), Secrets: keystore{s}, ReadAsset: s.readAsset, ReadAssetProgress: s.readAssetProgress}
 	eopts.SetDirs(engine.AppDirs(""))
 	if test != nil {
 		eopts.UseTest(test.options, &test.pin)

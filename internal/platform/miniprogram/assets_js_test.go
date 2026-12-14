@@ -251,3 +251,26 @@ func TestAssetReaderWithoutReadFile(t *testing.T) {
 		t.Fatalf("err = %v, want errors.ErrUnsupported", err)
 	}
 }
+
+func TestAssetReaderReadProgress(t *testing.T) {
+	files := &standInFiles{files: map[string][]byte{
+		"/resources/data/model.glb": []byte("glb-bytes"),
+	}}
+	r := newAssetReader(files.api(t), packageResourceRoots...)
+	var calls [][2]int64
+	data, err := r.readProgress(context.Background(), "data/model.glb", func(loaded, total int64) {
+		calls = append(calls, [2]int64{loaded, total})
+	})
+	if err != nil || string(data) != "glb-bytes" {
+		t.Fatalf("readProgress = %q, %v", data, err)
+	}
+	if len(calls) != 1 || calls[0] != [2]int64{9, 9} {
+		t.Fatalf("readProgress calls = %v, want [[9 9]]", calls)
+	}
+	calls = nil
+	if _, err := r.readProgress(context.Background(), "missing.glb", func(loaded, total int64) {
+		calls = append(calls, [2]int64{loaded, total})
+	}); !errors.Is(err, fs.ErrNotExist) || len(calls) != 0 {
+		t.Fatalf("missing readProgress err=%v calls=%v", err, calls)
+	}
+}

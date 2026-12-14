@@ -67,7 +67,7 @@ type surface struct {
 func Run(app engine.App, opts Options) {
 	s := newSurface(opts)
 	engineOpts := engine.Options{
-		ReadAsset: readAsset, NetworkWatcher: networkWatcher{},
+		ReadAsset: readAsset, ReadAssetProgress: readAssetProgress, NetworkWatcher: networkWatcher{},
 		Size: s.size0, Environment: s.env, Appearance: opts.Appearance, Perf: s.perf,
 	}
 	configureStorage(&engineOpts, opts.ID, js.Global())
