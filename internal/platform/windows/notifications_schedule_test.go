@@ -233,3 +233,48 @@ func TestToastRepeatManagerRefusesFailedSchedule(t *testing.T) {
 		t.Fatalf("failed schedule created %s", path)
 	}
 }
+
+func TestToastRepeatManagerSkipsStaleDispatchedChain(t *testing.T) {
+	clk := &fakeToastClock{now: time.Date(2026, 5, 1, 8, 0, 0, 0, time.UTC)}
+	path := filepath.Join(t.TempDir(), toastScheduleName)
+	var scheduled []driver.Notification
+	var queued []func()
+
+	m := newToastRepeatManager(
+		path,
+		func(n driver.Notification) (time.Time, bool) {
+			scheduled = append(scheduled, n)
+			return n.At, true
+		},
+		nil,
+		func(fn func()) { queued = append(queued, fn) },
+	)
+	m.sched.Now = clk.Now
+	m.sched.AfterFunc = clk.AfterFunc
+	m.sched.MaxStep = -1
+
+	// Cancel by ID before dispatched chain runs suppresses stale scheduleOnce.
+	m.Schedule(driver.Notification{ID: "daily", Title: "Daily", At: time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC), Repeat: driver.NotificationDaily})
+	clk.Advance(time.Hour + 2*time.Second)
+	if len(queued) != 1 || len(scheduled) != 1 {
+		t.Fatalf("queued=%d scheduled=%d, want 1 and 1", len(queued), len(scheduled))
+	}
+	m.Cancel("daily")
+	queued[0]()
+	if len(scheduled) != 1 {
+		t.Fatalf("canceled chain still scheduled: %+v", scheduled)
+	}
+	queued = nil
+
+	// Stop() before dispatched chain runs suppresses stale scheduleOnce even though persisted entries stay intact.
+	m.Schedule(driver.Notification{ID: "daily2", Title: "Daily2", At: time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC), Repeat: driver.NotificationDaily})
+	clk.Advance(time.Hour)
+	if len(queued) != 1 || len(scheduled) != 2 {
+		t.Fatalf("queued=%d scheduled=%d, want 1 and 2", len(queued), len(scheduled))
+	}
+	m.Stop()
+	queued[0]()
+	if len(scheduled) != 2 {
+		t.Fatalf("stopped chain still scheduled: %+v", scheduled)
+	}
+}

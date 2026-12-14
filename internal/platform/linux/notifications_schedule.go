@@ -81,25 +81,36 @@ func (s *linuxNotificationScheduler) Stop() {
 	s.mu.Unlock()
 }
 
-func (s *linuxNotificationScheduler) onFire(n driver.Notification, nextAt time.Time, seq uint64) {
+func (s *linuxNotificationScheduler) onFire(n driver.Notification, nextAt time.Time, tok *driver.NotificationToken) {
 	s.mu.Lock()
 	appID := s.appIDs[n.ID]
-	if nextAt.IsZero() && !s.sched.Canceled(n.ID, seq) {
+	canceled := tok.Canceled()
+	if nextAt.IsZero() && !canceled {
 		delete(s.appIDs, n.ID)
 	}
 	s.mu.Unlock()
+	if canceled || s.show == nil {
+		return
+	}
 
 	deliver := n
 	deliver.At = time.Time{}
-	run := func() {
-		if s.sched.Canceled(deliver.ID, seq) || s.show == nil {
+	if s.enqueue != nil {
+		done := tok.Retain()
+		if tok.Canceled() {
+			done()
 			return
 		}
-		s.show(appID, deliver)
+		s.enqueue(func() {
+			defer done()
+			if tok.Canceled() {
+				return
+			}
+			s.show(appID, deliver)
+		})
+		return
 	}
-	if s.enqueue != nil {
-		s.enqueue(run)
-	} else {
-		run()
+	if !tok.Canceled() {
+		s.show(appID, deliver)
 	}
 }

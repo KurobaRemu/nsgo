@@ -1,6 +1,7 @@
 package web
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -136,5 +137,37 @@ func TestWebNotificationSchedulerPermissionScheduleAndRepeat(t *testing.T) {
 	s.Stop()
 	if s.Show(driver.Notification{ID: "late", Title: "Late", At: clk.now.Add(time.Minute)}) {
 		t.Fatal("scheduled after Stop")
+	}
+}
+
+func TestWebNotificationSchedulerImmediateAndCompletedOneShots(t *testing.T) {
+	clk := &fakeWebClock{now: time.Date(2026, 7, 1, 8, 0, 0, 0, time.UTC)}
+	var shown int
+	s := newWebNotificationScheduler(
+		func() bool { return true },
+		func(driver.Notification) bool {
+			shown++
+			return true
+		},
+		nil,
+	)
+	s.sched.Now = clk.Now
+	s.sched.AfterFunc = clk.AfterFunc
+	s.sched.MaxStep = -1
+	defer s.Stop()
+
+	for i := range 200 {
+		if !s.Show(driver.Notification{ID: "imm-" + strconv.Itoa(i), Title: "Now"}) {
+			t.Fatalf("immediate show %d failed", i)
+		}
+	}
+	for i := range 100 {
+		if !s.Show(driver.Notification{ID: "once-" + strconv.Itoa(i), Title: "Later", At: clk.now.Add(time.Second)}) {
+			t.Fatalf("scheduled show %d failed", i)
+		}
+	}
+	clk.Advance(time.Second)
+	if shown != 300 || len(s.sched.Pending()) != 0 {
+		t.Fatalf("shown=%d pending=%d, want 300 and 0", shown, len(s.sched.Pending()))
 	}
 }

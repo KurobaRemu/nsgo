@@ -1,6 +1,7 @@
 package linux
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -174,5 +175,88 @@ func TestLinuxNotificationSchedulerSkipsQueuedWhenCanceled(t *testing.T) {
 	queued[0]()
 	if len(shown) != 0 {
 		t.Fatalf("canceled queued notification still showed: %+v", shown)
+	}
+}
+
+func TestLinuxNotificationSchedulerQueuedCancelReplaceClearStopAndImmediate(t *testing.T) {
+	clk := &fakeLinuxClock{now: time.Date(2026, 6, 1, 8, 0, 0, 0, time.UTC)}
+	var queued []func()
+	var shown []driver.Notification
+
+	s := newLinuxNotificationScheduler(
+		func() bool { return true },
+		func(_ string, n driver.Notification) bool {
+			shown = append(shown, n)
+			return true
+		},
+		nil,
+		func(fn func()) { queued = append(queued, fn) },
+	)
+	s.sched.Now = clk.Now
+	s.sched.AfterFunc = clk.AfterFunc
+	s.sched.MaxStep = -1
+
+	// Immediate notifications with distinct IDs do not leave pending or appID state behind.
+	for i := range 200 {
+		if !s.Show("dev.app", driver.Notification{ID: "imm-" + strconv.Itoa(i), Title: "Now"}) {
+			t.Fatalf("immediate show %d failed", i)
+		}
+	}
+	if len(shown) != 200 || len(s.appIDs) != 0 || len(s.sched.Pending()) != 0 {
+		t.Fatalf("after immediate: shown=%d appIDs=%d pending=%d", len(shown), len(s.appIDs), len(s.sched.Pending()))
+	}
+	shown = nil
+
+	// Completed queued one-shot delivers and clears appIDs.
+	s.Show("dev.app", driver.Notification{ID: "ok", Title: "OK", At: clk.now.Add(time.Minute)})
+	clk.Advance(time.Minute)
+	if len(queued) != 1 {
+		t.Fatalf("queued = %d, want 1", len(queued))
+	}
+	queued[0]()
+	if len(shown) != 1 || shown[0].ID != "ok" || len(s.appIDs) != 0 {
+		t.Fatalf("after normal queued delivery: shown=%+v appIDs=%d", shown, len(s.appIDs))
+	}
+	shown = nil
+	queued = nil
+
+	// Replacement while queued suppresses stale delivery.
+	s.Show("dev.app", driver.Notification{ID: "rep", Title: "Old", At: clk.now.Add(time.Minute)})
+	clk.Advance(time.Minute)
+	s.Show("dev.app", driver.Notification{ID: "rep", Title: "Immediate"})
+	queued[0]()
+	if len(shown) != 1 || shown[0].Title != "Immediate" {
+		t.Fatalf("replacement while queued: shown = %+v", shown)
+	}
+	shown = nil
+	queued = nil
+
+	// Close("") cancels queued delivery.
+	s.Show("dev.app", driver.Notification{ID: "clear", Title: "Clear", At: clk.now.Add(time.Minute)})
+	clk.Advance(time.Minute)
+	s.Close("")
+	queued[0]()
+	if len(shown) != 0 {
+		t.Fatalf("Close(\"\") did not suppress queued delivery: %+v", shown)
+	}
+	queued = nil
+
+	// Repeating notification canceled while queued suppresses stale delivery.
+	s.Show("dev.app", driver.Notification{ID: "daily", Title: "Daily", At: clk.now.Add(time.Minute), Repeat: driver.NotificationDaily})
+	clk.Advance(time.Minute)
+	s.Close("daily")
+	queued[0]()
+	if len(shown) != 0 {
+		t.Fatalf("Close(daily) did not suppress queued delivery: %+v", shown)
+	}
+	queued = nil
+
+	// Stop() on shutdown cancels queued delivery.
+	s.Show("dev.app", driver.Notification{ID: "stop", Title: "Stop", At: clk.now.Add(time.Minute)})
+	clk.Advance(time.Minute)
+	s.Stop()
+	queued[0]()
+	if len(shown) != 0 {
+		t.Fatalf("Stop() did not suppress queued delivery: %+v", shown)
 	}
 }

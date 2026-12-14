@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -41,13 +42,59 @@ type NotificationTimer interface {
 
 const defaultNotificationMaxStep = time.Minute
 
+// NotificationToken tracks whether a scheduled notification or in-flight delivery has been canceled, replaced, cleared or closed. It remains checkable by asynchronous callbacks after the scheduler drops the ID, without keeping per-ID cancellation history.
+type NotificationToken struct {
+	sched    *NotificationScheduler
+	id       string
+	seq      uint64
+	canceled atomic.Bool
+	refs     int // guarded by sched.mu; positive only while tracked in sched.inFlight
+}
+
+// Canceled reports whether this scheduled notification or delivery has since been canceled, replaced, cleared or closed.
+func (t *NotificationToken) Canceled() bool {
+	if t == nil {
+		return true
+	}
+	if t.canceled.Load() {
+		return true
+	}
+	if t.sched != nil {
+		if t.sched.closed.Load() || t.sched.clearSeq.Load() > t.seq {
+			return true
+		}
+	}
+	return false
+}
+
+// Retain keeps an in-flight one-shot delivery tracked for per-ID cancellation after Fire returns, for backends that hand delivery off to another goroutine or queue. The caller must invoke the returned function once the delivery finishes or is skipped; calling it more than once is a no-op.
+func (t *NotificationToken) Retain() func() {
+	if t == nil || t.sched == nil {
+		return func() {}
+	}
+	s := t.sched
+	s.mu.Lock()
+	if s.inFlight[t.id] != t {
+		s.mu.Unlock()
+		return func() {}
+	}
+	t.refs++
+	s.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.releaseInFlight(t)
+		})
+	}
+}
+
 type scheduledNotification struct {
 	n       Notification
 	hour    int
 	minute  int
 	second  int
 	weekday time.Weekday
-	seq     uint64
+	token   *NotificationToken
 	timer   NotificationTimer
 }
 
@@ -55,13 +102,13 @@ type scheduledNotification struct {
 type NotificationScheduler struct {
 	mu       sync.Mutex
 	entries  map[string]*scheduledNotification
-	canceled map[string]uint64
+	inFlight map[string]*NotificationToken
 	seq      uint64
-	clearSeq uint64
-	closed   bool
+	clearSeq atomic.Uint64
+	closed   atomic.Bool
 
-	// Fire runs outside the scheduler's lock when a scheduled notification comes due. nextAt is the next scheduled time for repeating notifications and zero for NotificationOnce. Async handlers can check Canceled(n.ID, seq) before delivering.
-	Fire func(n Notification, nextAt time.Time, seq uint64)
+	// Fire runs outside the scheduler's lock when a scheduled notification comes due. nextAt is the next scheduled time for repeating notifications and zero for NotificationOnce. Handlers check token.Canceled() before delivering; async handlers call token.Retain() before returning and invoke the returned release function once delivery finishes.
+	Fire func(n Notification, nextAt time.Time, token *NotificationToken)
 
 	// Now returns the current wall time; defaults to time.Now.
 	Now func() time.Time
@@ -73,28 +120,35 @@ type NotificationScheduler struct {
 	MaxStep time.Duration
 }
 
-// Schedule schedules n for its At (and repeats for Daily/Weekly), replacing any pending notification with the same ID. It returns the entry's sequence number and whether it was scheduled.
-func (s *NotificationScheduler) Schedule(n Notification) (uint64, bool) {
+// Schedule schedules n for its At (and repeats for Daily/Weekly), replacing any pending notification with the same ID. It returns the entry's cancellation token and whether it was scheduled.
+func (s *NotificationScheduler) Schedule(n Notification) (*NotificationToken, bool) {
 	if n.ID == "" || n.At.IsZero() {
-		return 0, false
+		return nil, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
-		return 0, false
+	if s.closed.Load() {
+		return nil, false
 	}
 	if s.entries == nil {
 		s.entries = map[string]*scheduledNotification{}
 	}
-	if s.canceled == nil {
-		s.canceled = map[string]uint64{}
+	if old := s.entries[n.ID]; old != nil {
+		if old.timer != nil {
+			old.timer.Stop()
+		}
+		old.token.canceled.Store(true)
 	}
-	if old := s.entries[n.ID]; old != nil && old.timer != nil {
-		old.timer.Stop()
+	if inflight := s.inFlight[n.ID]; inflight != nil {
+		inflight.canceled.Store(true)
+		delete(s.inFlight, n.ID)
 	}
 	s.seq++
-	seq := s.seq
-	s.canceled[n.ID] = seq
+	tok := &NotificationToken{
+		sched: s,
+		id:    n.ID,
+		seq:   s.seq,
+	}
 	h, m, sec := n.At.Clock()
 	e := &scheduledNotification{
 		n:       n,
@@ -102,34 +156,38 @@ func (s *NotificationScheduler) Schedule(n Notification) (uint64, bool) {
 		minute:  m,
 		second:  sec,
 		weekday: n.At.Weekday(),
-		seq:     seq,
+		token:   tok,
 	}
 	s.entries[n.ID] = e
 	s.armLocked(e, s.now())
-	return seq, true
+	return tok, true
 }
 
 // Cancel cancels the pending notification called id, or every pending notification when id is empty. It reports whether any pending notification was removed.
 func (s *NotificationScheduler) Cancel(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.seq++
 	if id == "" {
 		removed := len(s.entries) > 0
-		for k, e := range s.entries {
+		for _, e := range s.entries {
 			if e.timer != nil {
 				e.timer.Stop()
 			}
-			delete(s.entries, k)
+			e.token.canceled.Store(true)
 		}
-		s.clearSeq = s.seq
-		clear(s.canceled)
+		s.entries = nil
+		for _, tok := range s.inFlight {
+			tok.canceled.Store(true)
+		}
+		s.inFlight = nil
+		s.seq++
+		s.clearSeq.Store(s.seq)
 		return removed
 	}
-	if s.canceled == nil {
-		s.canceled = map[string]uint64{}
+	if inflight := s.inFlight[id]; inflight != nil {
+		inflight.canceled.Store(true)
+		delete(s.inFlight, id)
 	}
-	s.canceled[id] = s.seq
 	e, ok := s.entries[id]
 	if !ok {
 		return false
@@ -137,15 +195,9 @@ func (s *NotificationScheduler) Cancel(id string) bool {
 	if e.timer != nil {
 		e.timer.Stop()
 	}
+	e.token.canceled.Store(true)
 	delete(s.entries, id)
 	return true
-}
-
-// Canceled reports whether the scheduled notification with id and sequence seq has since been canceled, replaced, cleared or closed.
-func (s *NotificationScheduler) Canceled(id string, seq uint64) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.closed || s.clearSeq > seq || s.canceled[id] > seq
 }
 
 // Pending returns a snapshot of the currently pending notifications, sorted by scheduled time then ID.
@@ -169,19 +221,34 @@ func (s *NotificationScheduler) Pending() []Notification {
 func (s *NotificationScheduler) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return
 	}
-	s.closed = true
+	s.closed.Store(true)
 	s.seq++
-	s.clearSeq = s.seq
-	for k, e := range s.entries {
+	s.clearSeq.Store(s.seq)
+	for _, e := range s.entries {
 		if e.timer != nil {
 			e.timer.Stop()
 		}
-		delete(s.entries, k)
+		e.token.canceled.Store(true)
 	}
-	clear(s.canceled)
+	s.entries = nil
+	for _, tok := range s.inFlight {
+		tok.canceled.Store(true)
+	}
+	s.inFlight = nil
+}
+
+func (s *NotificationScheduler) releaseInFlight(t *NotificationToken) {
+	s.mu.Lock()
+	if s.inFlight[t.id] == t {
+		t.refs--
+		if t.refs <= 0 {
+			delete(s.inFlight, t.id)
+		}
+	}
+	s.mu.Unlock()
 }
 
 func (s *NotificationScheduler) now() time.Time {
@@ -213,18 +280,18 @@ func (s *NotificationScheduler) armLocked(e *scheduledNotification, now time.Tim
 	if step := s.maxStep(); step > 0 && delay > step {
 		delay = step
 	}
-	id, seq := e.n.ID, e.seq
-	e.timer = s.afterFunc(delay, func() { s.onTick(id, seq) })
+	id, tok := e.n.ID, e.token
+	e.timer = s.afterFunc(delay, func() { s.onTick(id, tok) })
 }
 
-func (s *NotificationScheduler) onTick(id string, seq uint64) {
+func (s *NotificationScheduler) onTick(id string, tok *NotificationToken) {
 	s.mu.Lock()
-	if s.closed {
+	if s.closed.Load() {
 		s.mu.Unlock()
 		return
 	}
 	e := s.entries[id]
-	if e == nil || e.seq != seq {
+	if e == nil || e.token != tok {
 		s.mu.Unlock()
 		return
 	}
@@ -235,17 +302,29 @@ func (s *NotificationScheduler) onTick(id string, seq uint64) {
 		return
 	}
 	fired := e.n
+	fire := s.Fire
 	var nextAt time.Time
-	if e.n.Repeat == NotificationOnce {
-		delete(s.entries, id)
-	} else {
+	var trackInFlight bool
+	if e.n.Repeat == NotificationDaily || e.n.Repeat == NotificationWeekly {
 		nextAt = NextClockRepeat(e.hour, e.minute, e.second, e.weekday, e.n.Repeat, now)
 		e.n.At = nextAt
 		s.armLocked(e, now)
+	} else {
+		delete(s.entries, id)
+		if fire != nil {
+			if s.inFlight == nil {
+				s.inFlight = map[string]*NotificationToken{}
+			}
+			tok.refs = 1
+			s.inFlight[id] = tok
+			trackInFlight = true
+		}
 	}
-	fire := s.Fire
 	s.mu.Unlock()
 	if fire != nil {
-		fire(fired, nextAt, seq)
+		if trackInFlight {
+			defer s.releaseInFlight(tok)
+		}
+		fire(fired, nextAt, tok)
 	}
 }

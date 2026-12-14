@@ -54,8 +54,8 @@ func (s *webNotificationScheduler) Stop() {
 	s.sched.Close()
 }
 
-func (s *webNotificationScheduler) onFire(n driver.Notification, _ time.Time, seq uint64) {
-	if s.sched.Canceled(n.ID, seq) {
+func (s *webNotificationScheduler) onFire(n driver.Notification, _ time.Time, tok *driver.NotificationToken) {
+	if tok.Canceled() {
 		return
 	}
 	if s.permitted != nil && !s.permitted() {
