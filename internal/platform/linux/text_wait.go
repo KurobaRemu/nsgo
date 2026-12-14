@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/engine"
 )
 
 // Cross-thread GTK<->engine text wait contract (docs/architecture/text.md).
@@ -137,17 +138,122 @@ func (r engineWaitResult) String() string {
 	}
 }
 
+// perfWork tracks a surface's active main-thread timing intervals on the GTK
+// main thread so standalone pure-text callbacks record their GTK-thread
+// execution time once without double-counting work already enclosed in a
+// batch, animation tick, layout-to-after-paint pass, or outer text task.
+type perfWork struct {
+	monitor         *engine.PerfMonitor
+	now             func() time.Time
+	activeIntervals int
+	laidOut         time.Time
+}
+
+func (p *perfWork) clockNow() time.Time {
+	if p != nil && p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+func (p *perfWork) enclosed() bool {
+	return p != nil && (p.activeIntervals > 0 || !p.laidOut.IsZero())
+}
+
+// beginInterval starts a timed main-thread interval (such as batch application
+// or an animation tick) and returns an idempotent callback that ends it and
+// records the elapsed duration on p.monitor.
+func (p *perfWork) beginInterval(dirty bool) func() {
+	if p == nil || p.monitor == nil {
+		return func() {}
+	}
+	p.activeIntervals++
+	start := p.clockNow()
+	ended := false
+	return func() {
+		if ended {
+			return
+		}
+		ended = true
+		p.activeIntervals--
+		p.monitor.RecordWork(p.clockNow().Sub(start), dirty)
+	}
+}
+
+// beginLayout marks the start of the frame clock's layout-to-after-paint span.
+func (p *perfWork) beginLayout() {
+	if p == nil || p.monitor == nil {
+		return
+	}
+	p.laidOut = p.clockNow()
+}
+
+// endLayout closes an active layout-to-after-paint span and records its work.
+func (p *perfWork) endLayout() {
+	if p == nil || p.monitor == nil || p.laidOut.IsZero() {
+		return
+	}
+	cost := p.clockNow().Sub(p.laidOut)
+	p.laidOut = time.Time{}
+	p.monitor.RecordWork(cost, true)
+}
+
+// resetLayout cancels an in-progress layout-to-after-paint span without
+// recording work (for example when HUD ownership transfers or detaches).
+func (p *perfWork) resetLayout() {
+	if p == nil {
+		return
+	}
+	p.laidOut = time.Time{}
+}
+
+// textTimingFrame tracks the currently executing standalone text task on the
+// GTK main thread so nested drains belonging to another surface never bill the
+// enclosing surface.
+type textTimingFrame struct {
+	active   bool
+	work     *perfWork
+	excluded time.Duration
+}
+
 // textWaitGate bounds the lifetime of cross-thread text and input waits for a
-// single surface. Close must be called on the GTK main thread so it is strictly
-// ordered with respect to pure text tasks running on that thread.
+// single surface. Close and perf-work updates must be called on the GTK main
+// thread so they are strictly ordered with respect to pure text tasks running
+// on that thread.
 type textWaitGate struct {
 	closed     chan struct{}
 	closedFlag atomic.Bool
 	once       sync.Once
+	work       *perfWork
+	workFn     func() *perfWork
 }
 
 func newTextWaitGate() textWaitGate {
 	return textWaitGate{closed: make(chan struct{})}
+}
+
+// setPerfWork binds or clears the surface's main-thread perfWork tracker.
+// Call only on the GTK main thread.
+func (g *textWaitGate) setPerfWork(work *perfWork) {
+	if g == nil {
+		return
+	}
+	g.work = work
+}
+
+// perfWork returns the surface's active perfWork tracker, or nil when
+// performance monitoring is disabled. Call only on the GTK main thread.
+func (g *textWaitGate) perfWork() *perfWork {
+	if g == nil {
+		return nil
+	}
+	if g.work != nil {
+		return g.work
+	}
+	if g.workFn != nil {
+		return g.workFn()
+	}
+	return nil
 }
 
 // Close marks the surface closed for text dispatch and unblocks any callers
@@ -213,8 +319,9 @@ type textDispatcher struct {
 
 	reqPool sync.Pool
 
-	drainDepth atomic.Int32
-	waitDepth  atomic.Int32
+	drainDepth   atomic.Int32
+	waitDepth    atomic.Int32
+	activeTiming textTimingFrame
 
 	dispatched        atomic.Uint64
 	drained           atomic.Uint64
@@ -258,6 +365,63 @@ func (d *textDispatcher) stats() textWaitStats {
 	}
 }
 
+// runTimed executes fn on the GTK main thread and, when gate belongs to a
+// monitored surface outside any enclosing timed main-thread interval, records
+// fn's GTK-thread execution time on that surface without marking a frame dirty.
+// Call only on the GTK main thread.
+func (d *textDispatcher) runTimed(gate *textWaitGate, fn func()) {
+	pw := gate.perfWork()
+	if pw == nil || pw.monitor == nil {
+		if !d.activeTiming.active || d.activeTiming.work == nil {
+			fn()
+			return
+		}
+		prev := d.activeTiming
+		d.activeTiming = textTimingFrame{active: true}
+		start := prev.work.clockNow()
+		defer func() {
+			elapsed := prev.work.clockNow().Sub(start)
+			d.activeTiming = prev
+			d.activeTiming.excluded += elapsed
+		}()
+		fn()
+		return
+	}
+	if pw.enclosed() {
+		if !d.activeTiming.active || d.activeTiming.work == nil || d.activeTiming.work == pw {
+			fn()
+			return
+		}
+		prev := d.activeTiming
+		d.activeTiming = textTimingFrame{active: true, work: pw}
+		start := prev.work.clockNow()
+		defer func() {
+			elapsed := prev.work.clockNow().Sub(start)
+			d.activeTiming = prev
+			d.activeTiming.excluded += elapsed
+		}()
+		fn()
+		return
+	}
+	prev := d.activeTiming
+	d.activeTiming = textTimingFrame{active: true, work: pw}
+	pw.activeIntervals++
+	start := pw.clockNow()
+	defer func() {
+		elapsed := pw.clockNow().Sub(start)
+		own := elapsed - d.activeTiming.excluded
+		pw.activeIntervals--
+		d.activeTiming = prev
+		if d.activeTiming.active && d.activeTiming.work != nil && d.activeTiming.work != pw {
+			d.activeTiming.excluded += elapsed
+		}
+		if own > 0 {
+			pw.monitor.RecordWork(own, false)
+		}
+	}()
+	fn()
+}
+
 // run executes fn on the GTK main thread under the pure text contract.
 //
 // If timeout > 0 and expires before the main thread claims the task, the task
@@ -274,7 +438,7 @@ func (d *textDispatcher) run(gate *textWaitGate, op textOpKind, timeout time.Dur
 			return false, errTextWaitClosed
 		}
 		d.dispatched.Add(1)
-		fn()
+		d.runTimed(gate, fn)
 		d.drained.Add(1)
 		return true, nil
 	}
@@ -294,7 +458,7 @@ func (d *textDispatcher) run(gate *textWaitGate, op textOpKind, timeout time.Dur
 			return
 		}
 		if !gate.Closed() {
-			fn()
+			d.runTimed(gate, fn)
 			ran = true
 			d.drained.Add(1)
 		}

@@ -17,8 +17,9 @@ import (
 // the root view and redrawn twice a second. While it measures, a tick
 // callback on the surface's frame clock runs at every refresh and closes
 // the frame (Vsync); the main thread's work is the batches applied, the
-// animation ticks, and each frame's layout and paint (from the frame
-// clock's layout signal to its after-paint one).
+// animation ticks, standalone GTK-thread Pango text operations, and each
+// frame's layout and paint (from the frame clock's layout signal to its
+// after-paint one).
 
 var (
 	gtkWidgetGetFrameClock      func(widget uintptr) uintptr
@@ -52,11 +53,12 @@ type hud struct {
 	node      uintptr
 	nodeText  string
 	nodeWidth float32
-	// clock is the frame clock connected to; laidOut when its frame's
-	// layout began.
-	clock   uintptr
-	laidOut time.Time
-	done    chan struct{}
+	// clock is the frame clock connected to; work tracks active main-thread
+	// timing intervals (batches, ticks, layout-to-after-paint) so standalone
+	// Pango text work is attributed once without double-counting.
+	clock uintptr
+	work  perfWork
+	done  chan struct{}
 	// owner is the window that draws the panel and ticks its frames: the
 	// primary window, or a window opened over a hidden primary (adoptPerf);
 	// nil while no window shows it. Every window that shares the hud still
@@ -64,11 +66,30 @@ type hud struct {
 	owner *window
 }
 
+func (h *hud) tracker() *perfWork {
+	if h == nil || h.monitor == nil {
+		return nil
+	}
+	if h.work.monitor == nil {
+		h.work.monitor = h.monitor
+	}
+	return &h.work
+}
+
+func (w *window) perfWork() *perfWork {
+	if w == nil || w.hud == nil {
+		return nil
+	}
+	return w.hud.tracker()
+}
+
 // startPerf installs w's monitor and shows its panel.
 func (w *window) startPerf() *engine.PerfMonitor {
 	bindPerf()
-	h := &hud{monitor: engine.NewPerfMonitor(), done: make(chan struct{}), owner: w}
+	m := engine.NewPerfMonitor()
+	h := &hud{monitor: m, work: perfWork{monitor: m}, done: make(chan struct{}), owner: w}
 	w.hud = h
+	w.textGate.setPerfWork(&h.work)
 	gtkWidgetAddTickCallback(w.surface, cbPerfTick, w.handle, 0)
 	go func() {
 		ticker := time.NewTicker(engine.PerfInterval)
@@ -92,8 +113,10 @@ func (w *window) adoptPerf(from *window) {
 	h := from.hud
 	prev := h.owner
 	h.dropNode()
-	h.owner, h.clock, h.laidOut = w, 0, time.Time{}
+	h.owner, h.clock = w, 0
+	h.work.resetLayout()
 	w.hud = h
+	w.textGate.setPerfWork(h.tracker())
 	if prev != nil && prev != w && !prev.closing.Load() && prev.surface != 0 {
 		gtkWidgetQueueDraw(prev.surface)
 	}
@@ -111,11 +134,13 @@ func (w *window) stopPerf() {
 	}
 	if h.owner == w {
 		h.dropNode()
-		h.owner, h.clock, h.laidOut = nil, 0, time.Time{}
+		h.owner, h.clock = nil, 0
+		h.work.resetLayout()
 	}
 	if w.primary {
 		close(h.done)
 	}
+	w.textGate.setPerfWork(nil)
 	w.hud = nil
 }
 
@@ -129,12 +154,7 @@ func (h *hud) dropNode() {
 // measuring starts timing main-thread work when a monitor measures, and
 // returns what records it; dirty says the work changes what shows.
 func (w *window) measuring(dirty bool) func() {
-	h := w.hud
-	if h == nil {
-		return func() {}
-	}
-	start := time.Now()
-	return func() { h.monitor.RecordWork(time.Since(start), dirty) }
+	return w.perfWork().beginInterval(dirty)
 }
 
 // update shows the latest readings in the window that draws the panel.
@@ -169,14 +189,13 @@ func perfTickCallback(widget, clock, data uintptr) int32 {
 
 func perfLayoutCallback(clock, data uintptr) {
 	if w := windowOf(data); w != nil && w.hud != nil && w.hud.owner == w {
-		w.hud.laidOut = time.Now()
+		w.hud.tracker().beginLayout()
 	}
 }
 
 func perfPaintedCallback(clock, data uintptr) {
-	if w := windowOf(data); w != nil && w.hud != nil && w.hud.owner == w && !w.hud.laidOut.IsZero() {
-		w.hud.monitor.RecordWork(time.Since(w.hud.laidOut), true)
-		w.hud.laidOut = time.Time{}
+	if w := windowOf(data); w != nil && w.hud != nil && w.hud.owner == w {
+		w.hud.tracker().endLayout()
 	}
 }
 

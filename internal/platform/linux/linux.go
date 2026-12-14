@@ -614,6 +614,7 @@ func newWindow(opts Options, embedded bool) *window {
 		epoch:      time.Now(),
 		embedded:   embedded,
 	}
+	w.textGate.workFn = w.perfWork
 	w.animator = driver.NewAnimator(w.animatorReport)
 	w.handle = registerWindow(w)
 	w.chrome.keys = map[string]menuRef{}

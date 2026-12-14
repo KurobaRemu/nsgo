@@ -475,6 +475,97 @@ func TestPerfHUDHiddenPrimaryAdoptsMainWindow(t *testing.T) {
 	})
 }
 
+// TestPerfStandalonePangoTextWork verifies on a real windowed GTK surface that
+// off-thread Pango measure/layout work attributes GTK execution time to the
+// window's PerfMonitor without marking a frame dirty on its own, and that
+// preparedText.Measure cache hits add zero work.
+func TestPerfStandalonePangoTextWork(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	app := func(*core.Scope) core.Node {
+		return core.View{Style: core.Style{Width: driver.Pt(320), Height: driver.Pt(240)}}
+	}
+	w := startTestWindow(t, app, Options{Title: "nsgo-perf-standalone-text", Width: 320, Height: 240, Perf: true})
+	w.engine.Sync()
+
+	const period = time.Second / 60
+	m := engine.NewPerfMonitor()
+	now := time.Now()
+	m.Vsync(now, period)
+	m.Mark("standalone-pango")
+
+	var prevWork *perfWork
+	w.onLoop(t, func() {
+		if w.hud == nil {
+			t.Fatal("window started with Perf:true has nil hud")
+		}
+		prevWork = w.textGate.perfWork()
+		if prevWork != w.hud.tracker() {
+			t.Fatalf("textGate.perfWork = %p, want hud tracker %p", prevWork, w.hud.tracker())
+		}
+		// Route only w.textGate's Pango ops to m so live window batches/ticks
+		// keep recording on w.hud without racing with the Vsync checks below.
+		w.textGate.setPerfWork(&perfWork{monitor: m})
+	})
+	defer w.onLoop(t, func() {
+		w.textGate.setPerfWork(prevWork)
+	})
+
+	// 1. Standalone measure + layout without dirty work must NOT present a frame.
+	p1 := w.Prepare(&driver.AttributedText{
+		Text:  "Standalone GTK Pango measurement and layout accounting check.",
+		Style: textStyle,
+	})
+	defer p1.Release()
+	s1 := p1.Measure(240)
+	l1 := p1.Layout(s1)
+	defer l1.Release()
+
+	now = now.Add(period)
+	m.Vsync(now, period)
+	if got := len(m.Snapshot().Frames); got != 0 {
+		t.Fatalf("standalone text work presented %d frames, want 0", got)
+	}
+
+	// 2. Standalone measure + layout followed by a 1 ns dirty batch records
+	// positive GTK-thread Pango work in the presented frame.
+	p2 := w.Prepare(&driver.AttributedText{
+		Text:  "Second standalone GTK Pango paragraph to verify positive attributed execution time.",
+		Style: textStyle,
+	})
+	defer p2.Release()
+	s2 := p2.Measure(240)
+	l2 := p2.Layout(s2)
+	defer l2.Release()
+
+	m.RecordWork(time.Nanosecond, true)
+	now = now.Add(period)
+	m.Vsync(now, period)
+	snap := m.Snapshot()
+	if len(snap.Frames) != 1 {
+		t.Fatalf("len(Frames) = %d, want 1", len(snap.Frames))
+	}
+	if snap.Frames[0] <= time.Nanosecond {
+		t.Fatalf("frame cost = %v, want > 1ns from standalone GTK Pango execution", snap.Frames[0])
+	}
+
+	// 3. Measure cache hit at the last measured width (s2.Width, set by Layout)
+	// skips runPangoOp and adds 0 work.
+	dispatchedBefore := pangoDispatcher.stats().Dispatched
+	_ = p2.Measure(s2.Width)
+	if got := pangoDispatcher.stats().Dispatched; got != dispatchedBefore {
+		t.Fatalf("cache-hit Measure dispatched %d ops, want 0", got-dispatchedBefore)
+	}
+	m.RecordWork(time.Millisecond, true)
+	now = now.Add(period)
+	m.Vsync(now, period)
+	snap = m.Snapshot()
+	if len(snap.Frames) != 2 || snap.Frames[1] != time.Millisecond {
+		t.Fatalf("cache-hit frame = %v, want second frame 1ms", snap.Frames)
+	}
+}
+
 // TestPrepareRolesReusesMaps verifies that ticking batches without ItemCreate
 // incur zero allocations in prepareRoles.
 func TestPrepareRolesReusesMaps(t *testing.T) {
