@@ -542,7 +542,7 @@ func (s *state) insert(text string, typed bool) []change {
 					e.text = pair[0] + inner + pair[1]
 					keep = [2]int{len(pair[0]), len(pair[0]) + len(inner)}
 				case text == pair[0] && sel.empty() && (next == "" || strings.ContainsAny(next, " \t)]}>,;")) &&
-					(pair[0] != pair[1] || !s.afterWord(sel.head)):
+					(pair[0] != pair[1] || pair[0] == "`" || !s.afterWord(sel.head)):
 					e.text = pair[0] + pair[1]
 					back = len(pair[1])
 				default:
@@ -558,8 +558,8 @@ func (s *state) insert(text string, typed bool) []change {
 	return s.run(p)
 }
 
-// afterWord reports whether p follows a word character: a quote typed
-// there is an apostrophe.
+// afterWord reports whether p follows a word character: ' and " typed
+// there do not auto-close.
 func (s *state) afterWord(p pos) bool {
 	if p.col == 0 {
 		return false

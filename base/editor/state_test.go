@@ -59,6 +59,56 @@ func TestTypingClosesAndIndents(t *testing.T) {
 	}
 }
 
+func TestTypingBacktickClosesAfterWord(t *testing.T) {
+	for _, lang := range []string{"markdown", "typescript", "go"} {
+		for _, word := range []string{"使用", "foo"} {
+			t.Run(lang+"/"+word, func(t *testing.T) {
+				s := newState(word)
+				s.lang = languageOf(lang)
+				s.setSels([]selection{caret(pos{0, len(word)})})
+				s.insert("`", true)
+				if got := s.r().text(); got != word+"``" {
+					t.Fatalf("text %q, want %q", got, word+"``")
+				}
+				if got, want := s.primary().head, (pos{0, len(word) + 1}); got != want {
+					t.Fatalf("caret %v, want %v", got, want)
+				}
+			})
+		}
+	}
+}
+
+func TestTypingQuoteAndBacktickAutoCloseRules(t *testing.T) {
+	tests := []struct {
+		name   string
+		before string
+		after  string
+		typed  string
+		want   string
+		caret  int
+	}{
+		{name: "apostrophe after word", before: "don", typed: "'", want: "don'", caret: len("don'")},
+		{name: "double quote after word", before: "foo", typed: `"`, want: `foo"`, caret: len(`foo"`)},
+		{name: "double quote after CJK word", before: "使用", typed: `"`, want: `使用"`, caret: len(`使用"`)},
+		{name: "backtick before word", after: "bar", typed: "`", want: "`bar", caret: 1},
+		{name: "backtick overtype", before: "`foo", after: "`", typed: "`", want: "`foo`", caret: len("`foo`")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newState(tt.before + tt.after)
+			s.lang = languageOf("typescript")
+			s.setSels([]selection{caret(pos{0, len(tt.before)})})
+			s.insert(tt.typed, true)
+			if got := s.r().text(); got != tt.want {
+				t.Fatalf("text %q, want %q", got, tt.want)
+			}
+			if got, want := s.primary().head, (pos{0, tt.caret}); got != want {
+				t.Fatalf("caret %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 func TestUndoGroupsTypingAndRestoresSelections(t *testing.T) {
 	s := goState("")
 	for _, c := range "hello world" {
