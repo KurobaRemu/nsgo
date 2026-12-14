@@ -382,3 +382,155 @@ func TestListAnimateFollowEndDisabledAndInverted(t *testing.T) {
 		})
 	}
 }
+
+// An oversized EstimatedSize (>= 25% of viewport) must not cause a newly
+// appended small row to animate once its real size is measured in the same
+// commit.
+func TestListAnimateFollowEndLargeEstimateMeasuresSmall(t *testing.T) {
+	const viewport Points = 600
+	type rowItem struct {
+		id     int
+		height Points
+	}
+	rows := make([]rowItem, 10)
+	for i := range rows {
+		rows[i] = rowItem{id: i + 1, height: 200}
+	}
+
+	var items *Signal[[]rowItem]
+	h := newHost(t, Size{Width: 400, Height: viewport}, func(cx *Scope) Node {
+		items = NewSignalFunc(cx, rows, nil)
+		return List{
+			TestID:                         "list",
+			Style:                          Style{FlexGrow: 1},
+			EstimatedSize:                  200, // >= viewport/4 (150)
+			MaintainVisibleContentPosition: &VisibleContentPosition{AutoscrollToBottomThreshold: 20},
+			AnimateFollowEnd:               true,
+			Count:                          func() int { return len(items.Get()) },
+			Key:                            func(i int) any { return items.Get()[i].id },
+			Row: func(cx *Scope, r ListRow) Node {
+				return View{StyleFunc: func() Style {
+					return Style{Height: Pt(items.Get()[r.Index()].height)}
+				}}
+			},
+		}
+	})
+	h.commit()
+	list := h.find("list")
+
+	// Move to bottom (10*200 - 600 = 1400).
+	h.tree.Dispatch(driver.Event{Kind: driver.EventScroll, ID: list.id, Point: Point{Y: 1400}, Count: 0})
+	h.commit()
+
+	// Append a 20pt message: pass 1 sees 200pt estimate (>= 150pt), pass 2
+	// measures 20pt (< 150pt). Commit must emit immediate ItemScrollBy(20), not
+	// an animated ItemScrollTo.
+	cur := slices.Clone(items.GetUntracked())
+	cur = append(cur, rowItem{id: 11, height: 20})
+	items.Set(cur)
+	b := h.commit()
+	cmds := listScrollItems(b, list.id)
+	if len(cmds) != 1 || cmds[0].Kind != driver.ItemScrollBy || cmds[0].Animated || cmds[0].Point.Y != 20 {
+		t.Fatalf("large-estimate 20pt append commands = %+v, want single immediate ItemScrollBy Y=20", cmds)
+	}
+	if list.list.st.followAnim {
+		t.Fatal("followAnim remained active after row measured below threshold")
+	}
+}
+
+// Enabling ReduceMotion mid-animation emits a non-animated ItemScrollTo so
+// platforms cancel the active ease and snap to the end cleanly.
+func TestListAnimateFollowEndReduceMotionCancelsInFlightEase(t *testing.T) {
+	const viewport Points = 600
+	easeOut := func(t float64) float64 { return 1 - (1-t)*(1-t)*(1-t) }
+
+	var last *Signal[Points]
+	h := newHost(t, Size{Width: 400, Height: viewport}, func(cx *Scope) Node {
+		last = NewSignal[Points](cx, 50)
+		return List{
+			TestID:                         "list",
+			Style:                          Style{FlexGrow: 1},
+			EstimatedSize:                  50,
+			MaintainVisibleContentPosition: &VisibleContentPosition{AutoscrollToBottomThreshold: 20},
+			AnimateFollowEnd:               true,
+			Count:                          func() int { return 20 },
+			Row: func(cx *Scope, r ListRow) Node {
+				return View{StyleFunc: func() Style {
+					if r.Index() == 19 {
+						return Style{Height: Pt(last.Get())}
+					}
+					return Style{Height: Pt(50)}
+				}}
+			},
+		}
+	})
+	h.commit()
+	list := h.find("list")
+
+	p := animatedScroller{frames: 10, curve: easeOut, drops: true}
+	p.offset = 400
+	h.tree.Dispatch(driver.Event{Kind: driver.EventScroll, ID: list.id, Point: Point{Y: 400}, Count: p.applied})
+	h.commit()
+
+	last.Set(290) // +240pt -> animated to 640
+	b := h.commit()
+	p.apply(b, list.id, max(list.scroll.content.Height-viewport, 0))
+	p.step(h, list.id)
+	h.commit()
+	if !p.gliding || !list.list.st.followAnim {
+		t.Fatalf("expected active glide and followAnim, got gliding=%v followAnim=%v", p.gliding, list.list.st.followAnim)
+	}
+
+	// Enable ReduceMotion and add 20pt while gliding: must send non-animated
+	// ItemScrollTo(660) to cancel the ease and jump directly to 660.
+	h.root.Env().set(Environment{ReduceMotion: true})
+	last.Set(310)
+	b = h.commit()
+	cmds := listScrollItems(b, list.id)
+	if len(cmds) != 1 || cmds[0].Kind != driver.ItemScrollTo || cmds[0].Animated || cmds[0].Point.Y != 660 {
+		t.Fatalf("mid-flight ReduceMotion commands = %+v, want single non-animated ItemScrollTo Y=660", cmds)
+	}
+	p.apply(b, list.id, max(list.scroll.content.Height-viewport, 0))
+	if p.gliding || p.offset != 660 || list.list.st.followAnim {
+		t.Fatalf("after ReduceMotion cancel: gliding=%v offset=%v followAnim=%v, want false 660 false", p.gliding, p.offset, list.list.st.followAnim)
+	}
+}
+
+// Clearing a list's own follow-end ItemScrollTo must not erase an ItemScrollTo
+// placed on its scroll view by a nested ListViewportParent child list.
+func TestListAnimateFollowEndPreservesNestedParentViewportScrollTo(t *testing.T) {
+	innerRef := &Ref{}
+	h := newHost(t, Size{Width: 400, Height: 400}, func(cx *Scope) Node {
+		inner := List{
+			Ref:           innerRef,
+			TestID:        "inner",
+			Viewport:      ListViewportParent,
+			EstimatedSize: 40,
+			Count:         func() int { return 30 },
+			Row: func(cx *Scope, r ListRow) Node {
+				return View{Style: Style{Height: Pt(40)}}
+			},
+		}
+		return List{
+			TestID:                         "outer",
+			Style:                          Style{FlexGrow: 1},
+			EstimatedSize:                  50,
+			MaintainVisibleContentPosition: &VisibleContentPosition{AutoscrollToBottomThreshold: 20},
+			AnimateFollowEnd:               true,
+			Header:                         inner,
+			Count:                          func() int { return 10 },
+			Row: func(cx *Scope, r ListRow) Node {
+				return View{Style: Style{Height: Pt(50)}}
+			},
+		}
+	})
+	h.commit()
+	outer := h.find("outer")
+
+	innerRef.ScrollToIndex(15, false)
+	b := h.commit()
+	cmds := listScrollItems(b, outer.id)
+	if len(cmds) != 1 || cmds[0].Kind != driver.ItemScrollTo || cmds[0].Point.Y != 600 {
+		t.Fatalf("nested ListViewportParent ScrollToIndex commands = %+v, want ItemScrollTo Y=600", cmds)
+	}
+}

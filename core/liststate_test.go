@@ -399,28 +399,28 @@ func TestListStateAnimateFollowEndThresholdAndRetarget(t *testing.T) {
 	l := testList(20, 50, 600)
 	l.followEnd = 20
 	l.animateFollowEnd = true
-	if by, to, anim := l.anchorEndStep(1, 0, true); by != 0 || to != 0 || anim {
-		t.Fatalf("initial anchorEndStep = (%v, %v, %v), want (0, 0, false)", by, to, anim)
+	if by, to, hasTo, anim := l.anchorEndStep(1, 0, true); by != 0 || to != 0 || hasTo || anim {
+		t.Fatalf("initial anchorEndStep = (%v, %v, %v, %v), want (0, 0, false, false)", by, to, hasTo, anim)
 	}
 	// Move to the end (1000 - 600 = 400).
 	l.offset = 400
 
 	// 20pt growth: immediate follow.
 	l.measured(19, 70)
-	if by, to, anim := l.anchorEndStep(2, 0, true); by != 20 || to != 0 || anim || l.offset != 420 {
-		t.Fatalf("20pt growth = (%v, %v, %v) offset=%v, want (20, 0, false) offset=420", by, to, anim, l.offset)
+	if by, to, hasTo, anim := l.anchorEndStep(2, 0, true); by != 20 || to != 0 || hasTo || anim || l.offset != 420 {
+		t.Fatalf("20pt growth = (%v, %v, %v, %v) offset=%v, want (20, 0, false, false) offset=420", by, to, hasTo, anim, l.offset)
 	}
 
 	// 149pt growth (< 150pt): immediate follow.
 	l.measured(19, 219)
-	if by, to, anim := l.anchorEndStep(3, 0, true); by != 149 || to != 0 || anim || l.offset != 569 {
-		t.Fatalf("149pt growth = (%v, %v, %v) offset=%v, want (149, 0, false) offset=569", by, to, anim, l.offset)
+	if by, to, hasTo, anim := l.anchorEndStep(3, 0, true); by != 149 || to != 0 || hasTo || anim || l.offset != 569 {
+		t.Fatalf("149pt growth = (%v, %v, %v, %v) offset=%v, want (149, 0, false, false) offset=569", by, to, hasTo, anim, l.offset)
 	}
 
 	// Exact 150pt boundary: animated follow.
 	l.measured(19, 369)
-	if by, to, anim := l.anchorEndStep(4, 0, true); by != 0 || to != 719 || !anim || l.offset != 569 || !l.followAnim {
-		t.Fatalf("150pt growth = (%v, %v, %v) offset=%v followAnim=%v, want (0, 719, true) offset=569", by, to, anim, l.offset, l.followAnim)
+	if by, to, hasTo, anim := l.anchorEndStep(4, 0, true); by != 0 || to != 719 || !hasTo || !anim || l.offset != 569 || !l.followAnim {
+		t.Fatalf("150pt growth = (%v, %v, %v, %v) offset=%v followAnim=%v, want (0, 719, true, true) offset=569", by, to, hasTo, anim, l.offset, l.followAnim)
 	}
 
 	// Platform progresses partway to 630, then 20pt arrives mid-animation -> retargets to 739.
@@ -429,8 +429,8 @@ func TestListStateAnimateFollowEndThresholdAndRetarget(t *testing.T) {
 		t.Fatal("followAnim ended while moving forward toward target")
 	}
 	l.measured(19, 389)
-	if by, to, anim := l.anchorEndStep(5, 0, true); by != 0 || to != 739 || !anim || l.offset != 630 {
-		t.Fatalf("mid-animation growth = (%v, %v, %v) offset=%v, want (0, 739, true) offset=630", by, to, anim, l.offset)
+	if by, to, hasTo, anim := l.anchorEndStep(5, 0, true); by != 0 || to != 739 || !hasTo || !anim || l.offset != 630 {
+		t.Fatalf("mid-animation growth = (%v, %v, %v, %v) offset=%v, want (0, 739, true, true) offset=630", by, to, hasTo, anim, l.offset)
 	}
 
 	// Platform reaches 739 -> animation completes; next 20pt follows immediately.
@@ -439,14 +439,14 @@ func TestListStateAnimateFollowEndThresholdAndRetarget(t *testing.T) {
 		t.Fatal("followAnim stayed active after reaching target")
 	}
 	l.measured(19, 409)
-	if by, to, anim := l.anchorEndStep(6, 0, true); by != 20 || to != 0 || anim || l.offset != 759 {
-		t.Fatalf("post-landing 20pt growth = (%v, %v, %v) offset=%v, want (20, 0, false) offset=759", by, to, anim, l.offset)
+	if by, to, hasTo, anim := l.anchorEndStep(6, 0, true); by != 20 || to != 0 || hasTo || anim || l.offset != 759 {
+		t.Fatalf("post-landing 20pt growth = (%v, %v, %v, %v) offset=%v, want (20, 0, false, false) offset=759", by, to, hasTo, anim, l.offset)
 	}
 
 	// Reduced motion (allowAnimate=false) snaps a 240pt jump immediately.
 	l.measured(19, 649)
-	if by, to, anim := l.anchorEndStep(7, 0, false); by != 240 || to != 0 || anim || l.offset != 999 {
-		t.Fatalf("reduced-motion 240pt = (%v, %v, %v) offset=%v, want (240, 0, false) offset=999", by, to, anim, l.offset)
+	if by, to, hasTo, anim := l.anchorEndStep(7, 0, false); by != 240 || to != 0 || hasTo || anim || l.offset != 999 {
+		t.Fatalf("reduced-motion 240pt = (%v, %v, %v, %v) offset=%v, want (240, 0, false, false) offset=999", by, to, hasTo, anim, l.offset)
 	}
 }
 
@@ -463,23 +463,23 @@ func TestListStateAnimateFollowEndPrependAndCancel(t *testing.T) {
 	if before != 250 || l.offset != 650 {
 		t.Fatalf("prepend splice: anchor=%v offset=%v, want 250, 650", before, l.offset)
 	}
-	if by, to, anim := l.anchorEndStep(2, before, true); by != 0 || to != 0 || anim || l.offset != 650 {
-		t.Fatalf("prepend at end = (%v, %v, %v) offset=%v, want (0, 0, false) offset=650", by, to, anim, l.offset)
+	if by, to, hasTo, anim := l.anchorEndStep(2, before, true); by != 0 || to != 0 || hasTo || anim || l.offset != 650 {
+		t.Fatalf("prepend at end = (%v, %v, %v, %v) offset=%v, want (0, 0, false, false) offset=650", by, to, hasTo, anim, l.offset)
 	}
 
 	// Prepending 400pt while scrolled up (300pt from end) must not jump to the bottom.
 	l.offset = 350 // end is 650, distance is 300 > followEnd(20)
 	l.splice(0, 0, 8, nil)
 	before = l.takeSpliceAnchor()
-	if by, to, anim := l.anchorEndStep(3, before, true); by != 0 || to != 0 || anim || l.offset != 750 {
-		t.Fatalf("prepend scrolled up = (%v, %v, %v) offset=%v, want (0, 0, false) offset=750", by, to, anim, l.offset)
+	if by, to, hasTo, anim := l.anchorEndStep(3, before, true); by != 0 || to != 0 || hasTo || anim || l.offset != 750 {
+		t.Fatalf("prepend scrolled up = (%v, %v, %v, %v) offset=%v, want (0, 0, false, false) offset=750", by, to, hasTo, anim, l.offset)
 	}
 
 	// Return to end (1050), trigger 240pt animation, then scroll backward (cancel).
 	l.offset = 1050
 	l.measured(32, 290)
-	if _, to, anim := l.anchorEndStep(4, 0, true); !anim || to != 1290 {
-		t.Fatalf("240pt growth = (%v, %v), want (1290, true)", to, anim)
+	if _, to, hasTo, anim := l.anchorEndStep(4, 0, true); !hasTo || !anim || to != 1290 {
+		t.Fatalf("240pt growth = (%v, %v, %v), want (1290, true, true)", to, hasTo, anim)
 	}
 	l.movedTo(1120, true)
 	l.movedTo(1080, true) // moved backward -> cancels
@@ -488,7 +488,32 @@ func TestListStateAnimateFollowEndPrependAndCancel(t *testing.T) {
 	}
 	// Further 240pt append leaves reading position alone.
 	l.measured(32, 530)
-	if by, to, anim := l.anchorEndStep(5, 0, true); by != 0 || to != 0 || anim || l.offset != 1080 {
-		t.Fatalf("append after cancel = (%v, %v, %v) offset=%v, want (0, 0, false) offset=1080", by, to, anim, l.offset)
+	if by, to, hasTo, anim := l.anchorEndStep(5, 0, true); by != 0 || to != 0 || hasTo || anim || l.offset != 1080 {
+		t.Fatalf("append after cancel = (%v, %v, %v, %v) offset=%v, want (0, 0, false, false) offset=1080", by, to, hasTo, anim, l.offset)
+	}
+}
+
+func TestListStateAnimateFollowEndOverscrollAndStopInFlight(t *testing.T) {
+	l := testList(20, 50, 600)
+	l.followEnd = 20
+	l.animateFollowEnd = true
+	l.anchorEndStep(1, 0, true)
+	// Simulate rubber-band overscroll 10pt past the bottom (end = 400).
+	l.offset = 410
+	l.measured(19, 290) // +240pt -> end = 640
+	if by, to, hasTo, anim := l.anchorEndStep(2, 0, true); by != 0 || to != 640 || !hasTo || !anim || !l.followAnim {
+		t.Fatalf("overscroll start = (%v, %v, %v, %v) followAnim=%v, want (0, 640, true, true)", by, to, hasTo, anim, l.followAnim)
+	}
+	// First animation frame settles from 400 -> 405; must not cancel as backward scroll.
+	l.movedTo(405, true)
+	if !l.followAnim {
+		t.Fatal("frame 1 after bottom overscroll falsely cancelled followAnim")
+	}
+	// Mid-animation, content shrinks past current offset (450 -> end 430):
+	// must emit a non-animated ScrollTo to cancel the active ease cleanly.
+	l.movedTo(450, true)
+	l.measured(19, 80) // end = 430 <= offset 450
+	if by, to, hasTo, anim := l.anchorEndStep(3, 0, true); by != 0 || to != 430 || !hasTo || anim || l.followAnim || l.offset != 430 {
+		t.Fatalf("shrink past offset = (%v, %v, %v, %v) followAnim=%v offset=%v, want (0, 430, true, false) false 430", by, to, hasTo, anim, l.followAnim, l.offset)
 	}
 }

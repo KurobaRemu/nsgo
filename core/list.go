@@ -303,6 +303,10 @@ type listNode struct {
 	reusedInPass   int
 	newCellNodes   uint64
 	reuseWarned    bool
+	// followTo is the pending ItemScrollTo placed on view.scroll.to by
+	// anchorEndStep in the current commit, tracked by pointer so clearing or
+	// updating it never clobbers a child ListViewportParent list's outerTo.
+	followTo *driver.MountItem
 }
 
 // Paced binding, as NSH's: a fast scroll or a jump asks for a screen of
@@ -794,7 +798,7 @@ func (t *Tree) updateList(v *node) bool {
 	anchor += st.takeSpliceAnchor()
 	beforeAnchor := anchor
 	reduceMotion := t.root.Env().reduce.GetUntracked()
-	endBy, endTo, endAnim := st.anchorEndStep(t.commits, beforeAnchor, !reduceMotion)
+	endBy, endTo, endHasTo, endAnim := st.anchorEndStep(t.commits, beforeAnchor, !reduceMotion)
 	anchor += endBy
 	var retarget *Points
 	by, to, re := st.followPin(anchor)
@@ -802,7 +806,15 @@ func (t *Tree) updateList(v *node) bool {
 	if re {
 		// The new target is in the sizes just measured, so the anchoring scroll is already in it: sent too, it would move the target by as much, since a scroll by joins a scroll to sent in the same batch (emitScrollBy).
 		retarget, anchor = &to, 0
-		endAnim = false
+		endHasTo, endAnim = false, false
+	}
+	clearFollowTo := func() {
+		if !st.parent && ln.followTo != nil {
+			if v.scroll.to == ln.followTo {
+				v.scroll.to = nil
+			}
+			ln.followTo = nil
+		}
 	}
 
 	// Scroll commands, now that sizes are known: the window follows a
@@ -829,10 +841,8 @@ func (t *Tree) updateList(v *node) bool {
 			st.pin = &p
 		}
 		// The jump sets the offset outright: the anchoring scroll this update's changes asked for is already in it.
-		retarget, endAnim, anchor = nil, false, 0
-		if !st.parent {
-			v.scroll.to = nil
-		}
+		retarget, endHasTo, endAnim, anchor = nil, false, false, 0
+		clearFollowTo()
 		if !cmd.animated {
 			st.jump(offset)
 		}
@@ -851,15 +861,28 @@ func (t *Tree) updateList(v *node) bool {
 		if st.parent {
 			outerTo = &driver.MountItem{Kind: driver.ItemScrollTo, ID: outer.view.id, Point: ln.along(outer.start + *retarget), Animated: true}
 		} else {
-			v.scroll.to = nil
+			clearFollowTo()
 			t.scrollTo(v, ln.along(*retarget), true)
 		}
 	}
-	if endAnim && !st.parent {
-		v.scroll.to = &driver.MountItem{Kind: driver.ItemScrollTo, ID: v.id, Point: ln.along(endTo), Animated: true}
+	if !st.parent && ln.followTo != nil && v.scroll.to != ln.followTo {
+		ln.followTo = nil
+	}
+	if endHasTo && !st.parent {
+		if !endAnim {
+			anchor = 0
+		}
+		it := &driver.MountItem{Kind: driver.ItemScrollTo, ID: v.id, Point: ln.along(endTo), Animated: endAnim}
+		v.scroll.to = it
+		ln.followTo = it
 		t.mark(v)
-	} else if !st.parent && !st.followAnim && v.scroll.to != nil {
-		v.scroll.to = nil
+	} else if !st.parent && ln.followTo != nil {
+		if !st.followAnim && ln.followTo.Animated {
+			clearFollowTo()
+		} else if !ln.followTo.Animated && endBy != 0 {
+			ln.followTo.Point = ln.along(st.offset)
+			anchor -= endBy
+		}
 	}
 
 	// An offset past the content, after rows went, is where the platform
