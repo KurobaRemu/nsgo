@@ -1695,20 +1695,6 @@ func (l *textLayout) drawRuns(cr uintptr, x, y driver.Points) {
 	}
 }
 
-// indexAt returns the byte offset of the character nearest x, y, in the
-// text's points.
-func (l *textLayout) indexAt(x, y driver.Points) int {
-	if l.text == "" {
-		return 0
-	}
-	if l.layout == 0 {
-		l.ensure(scratchCairo())
-	}
-	var index, trailing int32
-	pangoLayoutXyToIndex(l.layout, int32(x*pangoScale), int32(y*pangoScale), &index, &trailing)
-	return int(index)
-}
-
 // glyphAt returns the byte offset of the character at x, y, in the text's points, or -1 off the glyphs. It makes the PangoLayout a text that has not drawn yet lacks, as snapshot does.
 func (l *textLayout) glyphAt(x, y driver.Points) int {
 	if l.text == "" {

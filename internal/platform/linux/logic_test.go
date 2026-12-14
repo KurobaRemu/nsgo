@@ -1276,6 +1276,135 @@ func TestSelectableTextCursorFollowsGlyphs(t *testing.T) {
 	}
 }
 
+func TestTextPressUsesDrawnGlyphs(t *testing.T) {
+	prevXY := pangoLayoutXyToIndex
+	prevIdle := gIdleAdd
+	t.Cleanup(func() {
+		pangoLayoutXyToIndex = prevXY
+		gIdleAdd = prevIdle
+	})
+	idle := make(chan struct{}, 1)
+	gIdleAdd = func(uintptr, uintptr) uint32 {
+		select {
+		case idle <- struct{}{}:
+		default:
+		}
+		return 1
+	}
+
+	const content = "link mid link"
+	// Glyphs occupy x in [0, 120) of the content: [0, 30) "link ",
+	// [30, 90) "mid ", [90, 120) "link". Pango returns 0 outside the glyphs
+	// while still writing the nearest character, which here is inside the
+	// leading or trailing link.
+	pangoLayoutXyToIndex = func(_ uintptr, x, y int32, index, trailing *int32) int32 {
+		px, py := float64(x)/pangoScale, float64(y)/pangoScale
+		*trailing = 0
+		switch {
+		case py < 0 || py >= 20:
+			*index = 0
+			return 0
+		case px < 0:
+			*index = 0
+			return 0
+		case px >= 120:
+			*index = int32(len(content) - 1)
+			return 0
+		case px < 30:
+			*index = 0
+			return 1
+		case px < 90:
+			*index = 5
+			return 1
+		default:
+			*index = 9
+			return 1
+		}
+	}
+
+	var events []driver.Event
+	eng := engine.Start(noopPlatform{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{
+		Event: func(_ uint32, ev driver.Event) { events = append(events, ev) },
+	})
+	t.Cleanup(eng.Close)
+
+	spans := []driver.TextSpan{
+		{Start: 0, End: 4, Link: true},
+		{Start: 4, End: 9},
+		{Start: 9, End: 13, Link: true},
+	}
+	text := &view{
+		id:      1,
+		kind:    driver.KindText,
+		events:  1<<driver.EventPress | 1<<driver.EventLongPress,
+		props:   driver.ViewProps{DelayLongPress: time.Millisecond},
+		style:   driver.ViewStyle{Opacity: 1},
+		content: driver.Bounds{Origin: driver.Point{X: 20}, Size: driver.Size{Width: 300, Height: 20}},
+		frame:   driver.Bounds{Size: driver.Size{Width: 340, Height: 20}},
+		text:    &textLayout{text: content, layout: 1},
+		spans:   spans,
+	}
+	w := &window{
+		engine: eng,
+		root:   text.id,
+		views:  []*view{nil, text},
+	}
+	pressIndex := func(at driver.Point) int {
+		t.Helper()
+		events = nil
+		w.press(at)
+		if len(events) != 1 || events[0].Kind != driver.EventPress || events[0].ID != text.id {
+			t.Fatalf("press at %v dispatched %+v, want one EventPress on %d", at, events, text.id)
+		}
+		return events[0].Index
+	}
+	longPressIndex := func(at driver.Point) int {
+		t.Helper()
+		events = nil
+		select {
+		case <-idle:
+		default:
+		}
+		w.startLongPress(at)
+		select {
+		case <-idle:
+		case <-time.After(time.Second):
+			t.Fatalf("long press at %v did not post", at)
+		}
+		w.runTasks()
+		if len(events) != 1 || events[0].Kind != driver.EventLongPress || events[0].ID != text.id {
+			t.Fatalf("long press at %v dispatched %+v, want one EventLongPress on %d", at, events, text.id)
+		}
+		return events[0].Index
+	}
+
+	for _, tc := range []struct {
+		name string
+		x    driver.Points
+		want int
+	}{
+		{"left of leading link", 5, -1},
+		{"inside leading link", 30, 0},
+		{"inside plain text", 70, 5},
+		{"inside trailing link", 120, 9},
+		{"right of trailing link", 160, -1},
+	} {
+		at := driver.Point{X: tc.x, Y: 10}
+		if got := pressIndex(at); got != tc.want {
+			t.Errorf("press %s at x=%v: Index = %d, want %d", tc.name, tc.x, got, tc.want)
+		}
+		if got := longPressIndex(at); got != tc.want {
+			t.Errorf("long press %s at x=%v: Index = %d, want %d", tc.name, tc.x, got, tc.want)
+		}
+	}
+	if driver.PressesAt(spans, -1) {
+		t.Error("PressesAt(-1) = true, want false outside glyphs")
+	}
+	if !driver.PressesAt(spans, 0) || !driver.PressesAt(spans, 9) || driver.PressesAt(spans, 5) {
+		t.Error("PressesAt does not identify the link spans")
+	}
+}
+
 func TestTextDecorationAndContentBounds(t *testing.T) {
 	l := &textLayout{
 		width:  60,

@@ -544,7 +544,7 @@ func (w *window) startLongPress(at driver.Point) {
 		ev.Point = v.surfacePoint(at)
 		// A long press on a text's span is the span's.
 		if l, ok := v.text.(*textLayout); ok && v.kind == driver.KindText {
-			ev.Index = l.indexAt(ev.Point.X-v.content.Origin.X, ev.Point.Y-v.content.Origin.Y)
+			ev.Index = l.glyphAt(ev.Point.X-v.content.Origin.X, ev.Point.Y-v.content.Origin.Y)
 		}
 	}
 	time.AfterFunc(delay, func() {

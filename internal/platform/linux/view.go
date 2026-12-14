@@ -621,7 +621,7 @@ func (w *window) pressOn(v *view, at driver.Point) {
 	ev.Kind, ev.ID, ev.Point, ev.Page = driver.EventPress, v.id, v.surfacePoint(at), at
 	if v.kind == driver.KindText {
 		if l, ok := v.text.(*textLayout); ok {
-			ev.Index = l.indexAt(ev.Point.X-v.content.Origin.X, ev.Point.Y-v.content.Origin.Y)
+			ev.Index = l.glyphAt(ev.Point.X-v.content.Origin.X, ev.Point.Y-v.content.Origin.Y)
 		}
 	}
 	w.engine.Dispatch(ev)
