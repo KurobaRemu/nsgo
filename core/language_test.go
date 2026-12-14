@@ -94,3 +94,60 @@ func TestDirectionFollowsLanguage(t *testing.T) {
 		t.Errorf("Arabic lays the row out left to right: %v, %v", first, second)
 	}
 }
+
+func TestSurfaceLanguageMatchIsolatesSurfaces(t *testing.T) {
+	type surfaceLang struct {
+		lang *core.Signal[string]
+	}
+	core.SetSurfaceLanguageMatch(func(cx *core.Scope, locale string) string {
+		st := cx.Env().I18nState(func(owner *core.Scope) any {
+			return &surfaceLang{lang: core.NewSignal(owner, "en")}
+		}).(*surfaceLang)
+		if st.lang.Get() == locale {
+			return locale
+		}
+		return "en"
+	})
+	defer core.SetLanguageMatch(nil)
+
+	var scope1 *core.Scope
+	textFor := func(cx *core.Scope) core.Node {
+		return core.Text{TestID: "lang", ContentFunc: func() string {
+			dir := "ltr"
+			if cx.Env().RTL() {
+				dir = "rtl"
+			}
+			return cx.Env().Language() + " " + dir
+		}}
+	}
+	app1 := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		scope1 = cx
+		return textFor(cx)
+	}, nsgotest.Environment(core.Environment{Locale: "ar"}))
+	app2 := nsgotest.Start(t, textFor, nsgotest.Environment(core.Environment{Locale: "ar"}))
+
+	if app1.Find("id:lang").Text != "en ltr" || app2.Find("id:lang").Text != "en ltr" {
+		t.Fatalf("initial = (%q, %q), want (en ltr, en ltr)", app1.Find("id:lang").Text, app2.Find("id:lang").Text)
+	}
+
+	app1.Post(func() {
+		st := scope1.Env().I18nState(nil).(*surfaceLang)
+		st.lang.Set("ar")
+		scope1.Env().NotifyLanguageChanged()
+	})
+	app1.Settle()
+	app2.Settle()
+
+	if got := app1.Find("id:lang").Text; got != "ar rtl" {
+		t.Errorf("app1 = %q, want ar rtl", got)
+	}
+	if app1.Language != "ar" {
+		t.Errorf("app1 platform Language = %q, want ar", app1.Language)
+	}
+	if got := app2.Find("id:lang").Text; got != "en ltr" {
+		t.Errorf("app2 = %q, want en ltr", got)
+	}
+	if app2.Language != "en" {
+		t.Errorf("app2 platform Language = %q, want en", app2.Language)
+	}
+}

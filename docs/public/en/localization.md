@@ -34,6 +34,20 @@ nsgo dev -lang en-XA
 
 Any build takes `--nsgo-lang=en-XA` too.
 
+## Loading translations at runtime
+
+To merge a downloaded language pack or partial override into one running window without affecting other windows or remounting views, call `Catalog.Merge` with that window's `cx`:
+
+```go
+err := locales.Catalog.Merge(cx, "fr", map[string]string{
+	"greeting": "Salut, {name} !",
+})
+```
+
+- Existing keys update in place while unaffected messages and form state stay intact.
+- Validation is atomic: an unknown key, invalid ICU MessageFormat syntax, or incompatible placeholder returns an error without applying any entry.
+- Read `locales.Catalog.LanguagesFor(cx)` to build a reactive language picker that includes newly loaded locales immediately, and `locales.For(cx).In(lang)` to look up a language's messages with that surface's runtime overrides and CLDR fallback order.
+
 ## Weeks, times and measures
 
 `i18n.Regional(cx)` gives the user's first day of the week, 12- or 24-hour clock, and units. Date pickers and time fields follow it. `i18n.RegionalOf(lang)` gives a language's defaults, with month and weekday names for building calendars.

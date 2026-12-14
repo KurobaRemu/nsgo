@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/nsgo-dev/nsgo/internal/cldr"
+	"github.com/nsgo-dev/nsgo/internal/icumsg"
 )
 
 // shareCatalog is the package whose messages the share extension says, which an app's catalogs supply under its import path as they supply any of NSGo's.
@@ -151,10 +152,10 @@ func shareText(m *catalogMessage, name string) (string, error) {
 	var b strings.Builder
 	for _, part := range m.parts {
 		switch part := part.(type) {
-		case msgText:
+		case icumsg.Text:
 			b.WriteString(string(part))
-		case msgArg:
-			if part.name != "app" || part.kind != "" {
+		case icumsg.Arg:
+			if part.Name != "app" || part.Kind != "" {
 				return "", fmt.Errorf("%s: the share extension writes only {app} in %s", shareCatalog, m.key)
 			}
 			b.WriteString(name)

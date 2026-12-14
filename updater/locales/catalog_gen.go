@@ -22,11 +22,19 @@ var Catalog = i18n.NewCatalog("en", "ja", "zh-Hans", "zh-Hant")
 type Messages struct {
 	lang, hc string
 	mark     bool
+	overlay  *i18n.Overlay
 }
 
 // In returns the messages in the catalog's language that suits locale
 // best, as zh-Hant suits zh-TW, else in the source language.
 func In(locale string) Messages { return Messages{lang: Catalog.Match(locale)} }
+
+// In returns the messages in the catalog's language that suits locale
+// best, keeping msgs's surface overrides and hour cycle.
+func (msgs Messages) In(locale string) Messages {
+	msgs.lang = Catalog.MatchOverlay(msgs.overlay, locale)
+	return msgs
+}
 
 // For returns the messages in the language the app shows under cx
 // (i18n.Language), their times as the user reads them; a binding that
@@ -34,9 +42,12 @@ func In(locale string) Messages { return Messages{lang: Catalog.Match(locale)} }
 //
 //go:noinline
 func For(cx *core.Scope) Messages {
-	msgs := In(i18n.Language(cx))
-	msgs.hc = cx.Env().LocaleSettings().HourCycle
-	return msgs
+	overlay := Catalog.Overlay(cx)
+	return Messages{
+		lang:    Catalog.MatchFor(cx, i18n.Language(cx)),
+		hc:      cx.Env().LocaleSettings().HourCycle,
+		overlay: overlay,
+	}
 }
 
 // Parameters names the parameters of each message that has some, by
@@ -153,12 +164,28 @@ func (msgs Messages) text(i int) string {
 	}
 	st := suppliedTexts.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if st != nil {
-			if t := (*st)[lang]; t != nil && t[i] != "" {
-				return t[i]
+		if lang != "" {
+			if msgs.overlay != nil {
+				if s, ok := msgs.overlay.Text(lang, keyOfText[i]); ok {
+					return s
+				}
 			}
-		}
-		if lang == "" {
+			if st != nil {
+				if t := (*st)[lang]; t != nil && t[i] != "" {
+					return t[i]
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if s, ok := msgs.overlay.Text(Source, keyOfText[i]); ok {
+					return s
+				}
+			}
+			if st != nil {
+				if t := (*st)[Source]; t != nil && t[i] != "" {
+					return t[i]
+				}
+			}
 			return textsEn.At(i)
 		}
 		if t := texts(lang); t != nil {
@@ -174,7 +201,20 @@ func (msgs Messages) text(i int) string {
 //
 //go:noinline
 func textFor(cx *core.Scope, i int) string {
-	return In(i18n.Language(cx)).text(i)
+	overlay := Catalog.Overlay(cx)
+	return Messages{lang: Catalog.MatchFor(cx, i18n.Language(cx)), overlay: overlay}.text(i)
+}
+
+// Register the catalog's message schema for runtime partial merges.
+func init() {
+	Catalog.Define(keyOfText[:],
+		i18n.MessageSpec{Key: "updateAvailable", Params: []i18n.Param{{Name: "app", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "updateAvailableMessage", Params: []i18n.Param{{Name: "app", Kind: i18n.ParamString}, {Name: "version", Kind: i18n.ParamString}, {Name: "current", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "updateReadyMessage", Params: []i18n.Param{{Name: "app", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "upToDateMessage", Params: []i18n.Param{{Name: "app", Kind: i18n.ParamString}, {Name: "version", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "installErrorMessage", Params: []i18n.Param{{Name: "app", Kind: i18n.ParamString}, {Name: "version", Kind: i18n.ParamString}}},
+		i18n.MessageSpec{Key: "updateStore", Params: []i18n.Param{{Name: "store", Kind: i18n.ParamString}}},
+	)
 }
 
 // Supply adds the messages t has in lang to the catalog, over its own.
@@ -252,9 +292,27 @@ func (msgs Messages) UpdateAvailable(app string) string {
 	}
 	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if s != nil {
-			if f := (*s)[lang].UpdateAvailable; f != nil {
-				return f(app)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "updateAvailable", app); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].UpdateAvailable; f != nil {
+					return f(app)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "updateAvailable", app); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].UpdateAvailable; f != nil {
+					return f(app)
+				}
 			}
 		}
 		switch lang {
@@ -285,9 +343,27 @@ func (msgs Messages) UpdateAvailableMessage(app string, version string, current 
 	}
 	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if s != nil {
-			if f := (*s)[lang].UpdateAvailableMessage; f != nil {
-				return f(app, version, current)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "updateAvailableMessage", app, version, current); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].UpdateAvailableMessage; f != nil {
+					return f(app, version, current)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "updateAvailableMessage", app, version, current); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].UpdateAvailableMessage; f != nil {
+					return f(app, version, current)
+				}
 			}
 		}
 		switch lang {
@@ -316,9 +392,27 @@ func (msgs Messages) UpdateReadyMessage(app string) string {
 	}
 	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if s != nil {
-			if f := (*s)[lang].UpdateReadyMessage; f != nil {
-				return f(app)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "updateReadyMessage", app); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].UpdateReadyMessage; f != nil {
+					return f(app)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "updateReadyMessage", app); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].UpdateReadyMessage; f != nil {
+					return f(app)
+				}
 			}
 		}
 		switch lang {
@@ -376,9 +470,27 @@ func (msgs Messages) UpToDateMessage(app string, version string) string {
 	}
 	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if s != nil {
-			if f := (*s)[lang].UpToDateMessage; f != nil {
-				return f(app, version)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "upToDateMessage", app, version); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].UpToDateMessage; f != nil {
+					return f(app, version)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "upToDateMessage", app, version); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].UpToDateMessage; f != nil {
+					return f(app, version)
+				}
 			}
 		}
 		switch lang {
@@ -434,9 +546,27 @@ func (msgs Messages) InstallErrorMessage(app string, version string) string {
 	}
 	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if s != nil {
-			if f := (*s)[lang].InstallErrorMessage; f != nil {
-				return f(app, version)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "installErrorMessage", app, version); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].InstallErrorMessage; f != nil {
+					return f(app, version)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "installErrorMessage", app, version); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].InstallErrorMessage; f != nil {
+					return f(app, version)
+				}
 			}
 		}
 		switch lang {
@@ -493,9 +623,27 @@ func (msgs Messages) UpdateStore(store string) string {
 	}
 	s := supplied.Load()
 	for lang := msgs.lang; ; lang = i18n.Parent(lang) {
-		if s != nil {
-			if f := (*s)[lang].UpdateStore; f != nil {
-				return f(store)
+		if lang != "" {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(lang, msgs.hc, "updateStore", store); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[lang].UpdateStore; f != nil {
+					return f(store)
+				}
+			}
+		} else {
+			if msgs.overlay != nil {
+				if t, ok := msgs.overlay.Format(Source, msgs.hc, "updateStore", store); ok {
+					return t
+				}
+			}
+			if s != nil {
+				if f := (*s)[Source].UpdateStore; f != nil {
+					return f(store)
+				}
 			}
 		}
 		switch lang {

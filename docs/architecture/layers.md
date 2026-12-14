@@ -53,7 +53,8 @@ nsgo
 │   │   └── locales                      Its alerts' words
 │   ├── icons/lucide                     The bundled icons
 │   └── i18n                             The language the app shows
-│       └── internal/cldr                Dates and pseudo locales by CLDR's data
+│       ├── internal/cldr                Dates and pseudo locales by CLDR's data
+│       └── internal/icumsg              ICU MessageFormat parser and placeholder checks shared with cmd/nsgo
 │
 ├── Backends
 │   ├── internal/platform
@@ -176,7 +177,7 @@ A line means "imports". `internal/moduletest/layering_test.go` checks the graph 
 - `nsgotest` imports `widget` for the timeline and activity values its test backend records, `keyboard` for `StartKeyboard`, and `miniprogram` for `RequestPayment` values its headless payment hook records. `internal/driver` holds the hooks without importing `widget`, `keyboard` or `miniprogram`.
 - `nsgotest` imports `internal/shaderir/` for headless fragment translation checks. The `gpu` package keeps the separate pipeline translation API.
 - `gamepad` imports `core`, `internal/driver` and `internal/platform/objcblock`, reaching GameController on Apple, XInput on Windows, evdev on Linux, `navigator.getGamepads` on the web, and `internal/driver`'s bridge on Android and in `nsgotest`.
-- `i18n` imports only `core` and `internal/cldr`; `base`'s packages import it for their catalogs, as `mobile/locales` and `ui/chat/locales` do for theirs.
+- `i18n` imports only `core`, `internal/cldr` and `internal/icumsg`; `base`'s packages import it for their catalogs, as `mobile/locales` and `ui/chat/locales` do for theirs.
 - `updater` imports only `core` and its catalogs; `internal/backend` imports it, to check as the app starts where the platform's updater keeps no schedule. `updater/updatekey`, the text form of update keys, imports nothing of NSGo's, so the tool and `project` link it.
 - `ui` imports `base`, `core`, `mobile`, `desktop` and the icons; `base` never imports it.
 - `base/terminal` is the package of `base` that is not portable (`unportable` in `layering_test.go`): `base/terminal` loads native libghostty-vt through purego (using NSGo's cgo-free bionic `internal/purego` subset on Android arm64 until upstream purego ships it) or an embedded browser WebAssembly module, runs programs on desktops and remote sessions there, on iOS, Android arm64 and in the browser, and elsewhere builds to report that it cannot.
@@ -244,7 +245,7 @@ Backends exchange view and service messages with `core` through the engine, so `
 - `ScopeCleanup`, which `core` sets, registers a cleanup on a scope's running owner, as `Scope.Cleanup` does, and returns what takes it off again, so a `gpu` resource's `Close` leaves nothing on the scope it was created under.
 - `UpdateDownload` lets `core.DownloadUpdate` use the platform HTTP client without a surface. It verifies and stages the package before installation is requested through the engine.
 
-Portable packages build unchanged for every target, with no purego, `syscall` or `unsafe`: `core`, `core/internal/*`, `base` but for `base/terminal`, `ui`, `i18n`, `mobile`, `web`, `audio`, `devtools`, `devtools/locales`, `desktop`, `icons`, `nsgotest`, `internal/automation`, `internal/driver`, `internal/appstartup`, `internal/keystroke`, `internal/mimeinfo`, `internal/layout`, `internal/testhost`, the shader compilers and `internal/engine`. No package has cgo files or hand-written C.
+Portable packages build unchanged for every target, with no purego, `syscall` or `unsafe`: `core`, `core/internal/*`, `base` but for `base/terminal`, `ui`, `i18n`, `internal/icumsg`, `mobile`, `web`, `audio`, `devtools`, `devtools/locales`, `desktop`, `icons`, `nsgotest`, `internal/automation`, `internal/driver`, `internal/appstartup`, `internal/keystroke`, `internal/mimeinfo`, `internal/layout`, `internal/testhost`, the shader compilers and `internal/engine`. No package has cgo files or hand-written C.
 
 ## Backends
 

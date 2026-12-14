@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/nsgo-dev/nsgo/internal/icumsg"
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/text/feature/plural"
 	"golang.org/x/text/language"
@@ -63,7 +64,7 @@ type catalogFile struct {
 
 type catalogMessage struct {
 	key, text, desc string
-	parts           []msgPart
+	parts           []icumsg.Part
 	line            int
 	// placeholders are the source's declared parameters, in order.
 	placeholders []param
@@ -282,7 +283,7 @@ func readCatalogFile(path, lang string, ds *diags) *catalogFile {
 // message, description and placeholders.
 func readMessage(k, v *yaml.Node, path string, ds *diags) *catalogMessage {
 	m := &catalogMessage{key: k.Value, line: k.Line}
-	if !validIdent(m.key) || m.key[0] == '_' {
+	if !icumsg.ValidIdent(m.key) || m.key[0] == '_' {
 		ds.errorf(path, k.Line, "key %q: want a letter, then letters, digits and _", m.key)
 		return nil
 	}
@@ -327,7 +328,7 @@ func readMessage(k, v *yaml.Node, path string, ds *diags) *catalogMessage {
 		ds.errorf(path, v.Line, "%s: want a message", m.key)
 		return nil
 	}
-	parts, err := parseMessage(m.text)
+	parts, err := icumsg.Parse(m.text)
 	if err != nil {
 		ds.errorf(path, m.line, "%s: %v", m.key, err)
 		return nil
@@ -344,11 +345,11 @@ var placeholderTypes = map[string]string{
 // sourceParams returns a source message's parameters: its placeholders',
 // in order, then the arguments it uses besides, typed by how it uses them.
 func sourceParams(m *catalogMessage, path string, ds *diags) []param {
-	order, uses := messageArgs(m.parts)
+	order, uses := icumsg.Args(m.parts)
 	var params []param
 	declared := map[string]bool{}
 	for _, p := range m.placeholders {
-		if !validArgName(p.name) {
+		if !icumsg.ValidArgName(p.name) {
 			ds.errorf(path, p.line, "%s: bad placeholder name %q", m.key, p.name)
 			continue
 		}
@@ -388,13 +389,13 @@ func sourceParams(m *catalogMessage, path string, ds *diags) []param {
 // inferredType is the type of a parameter without one: time.Time for a
 // date or a time, float64 for a percentage, int for another number or a
 // count, else string.
-func inferredType(use argUse) string {
+func inferredType(use icumsg.ArgUse) string {
 	switch {
-	case use&useDate != 0:
+	case use&icumsg.UseDate != 0:
 		return "time.Time"
-	case use&usePercent != 0:
+	case use&icumsg.UsePercent != 0:
 		return "float64"
-	case use&useNumber != 0:
+	case use&icumsg.UseNumber != 0:
 		return "int"
 	}
 	return "string"
@@ -403,7 +404,7 @@ func inferredType(use argUse) string {
 // checkTranslation checks a translation's arguments against the source's
 // parameters, and its plural cases against its language's categories.
 func checkTranslation(m *catalogMessage, params []param, lang, path string, ds *diags) {
-	_, uses := messageArgs(m.parts)
+	_, uses := icumsg.Args(m.parts)
 	for name, use := range uses {
 		i := slices.IndexFunc(params, func(p param) bool { return p.name == name })
 		if i < 0 {
@@ -416,20 +417,9 @@ func checkTranslation(m *catalogMessage, params []param, lang, path string, ds *
 }
 
 // checkUse checks that a message uses a parameter as its type allows.
-func checkUse(m *catalogMessage, p param, use argUse, path string, ds *diags) {
-	switch {
-	case use&useNumber != 0 && use&useSelect != 0:
-		ds.errorf(path, m.line, "%s: %s is both counted and selected on", m.key, p.name)
-	case use&useDate != 0 && use&(useNumber|useSelect) != 0:
-		ds.errorf(path, m.line, "%s: %s is both a date and a number or a choice", m.key, p.name)
-	case use&useDate != 0 && p.typ != "time.Time":
-		ds.errorf(path, m.line, "%s: %s is a %s, which a date or time cannot write", m.key, p.name, p.typ)
-	case use&(useNumber|useSelect) != 0 && p.typ == "time.Time":
-		ds.errorf(path, m.line, "%s: %s is a DateTime, which a number or a choice cannot use", m.key, p.name)
-	case use&useNumber != 0 && (p.typ == "string" || p.typ == "any"):
-		ds.errorf(path, m.line, "%s: %s is a %s, which a number or plural cannot count", m.key, p.name, p.typ)
-	case use&useSelect != 0 && p.typ != "string":
-		ds.errorf(path, m.line, "%s: %s is a %s, which select cannot choose by", m.key, p.name, p.typ)
+func checkUse(m *catalogMessage, p param, use icumsg.ArgUse, path string, ds *diags) {
+	if err := icumsg.CheckUse(p.name, p.typ, use); err != nil {
+		ds.errorf(path, m.line, "%s: %v", m.key, err)
 	}
 }
 
@@ -440,14 +430,14 @@ func checkUse(m *catalogMessage, p param, use argUse, path string, ds *diags) {
 func checkPluralCases(m *catalogMessage, lang, path string, ds *diags) {
 	for _, kind := range []string{"plural", "selectordinal"} {
 		info := pluralCategories(lang, kind == "selectordinal")
-		for _, choice := range pluralCases(m.parts, kind) {
-			for _, k := range choice.categories {
+		for _, choice := range icumsg.PluralCases(m.parts, kind) {
+			for _, k := range choice.Categories {
 				if !info.has[k] {
 					ds.warnf(path, m.line, "%s: %s has no %s %s case", m.key, lang, k, kind)
 				}
 			}
-			for _, k := range pluralKeys {
-				if !info.has[k] || slices.Contains(choice.categories, k) {
+			for _, k := range icumsg.PluralKeys {
+				if !info.has[k] || slices.Contains(choice.Categories, k) {
 					continue
 				}
 				if n, ok := info.single[k]; ok && exactCoversSingleton(choice, n) {
@@ -461,13 +451,13 @@ func checkPluralCases(m *catalogMessage, lang, path string, ds *diags) {
 
 // exactCoversSingleton reports whether choice's exact =N branches intercept
 // every non-negative input whose post-offset value equals singleton integer n.
-func exactCoversSingleton(choice pluralChoice, n int) bool {
-	want := float64(n) + choice.offset
-	if !slices.Contains(choice.exact, want) {
+func exactCoversSingleton(choice icumsg.PluralChoice, n int) bool {
+	want := float64(n) + choice.Offset
+	if !slices.Contains(choice.Exact, want) {
 		return false
 	}
-	if n > 0 && choice.offset > 0 {
-		if mirror := choice.offset - float64(n); mirror >= 0 && !slices.Contains(choice.exact, mirror) {
+	if n > 0 && choice.Offset > 0 {
+		if mirror := choice.Offset - float64(n); mirror >= 0 && !slices.Contains(choice.Exact, mirror) {
 			return false
 		}
 	}

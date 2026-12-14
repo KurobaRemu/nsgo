@@ -135,6 +135,8 @@ type Env struct {
 	headers [2]Points
 	// simulated is whether the OS is one the platform imitates (driver.Environment.Simulated), settled as the app starts.
 	simulated bool
+	// i18nState holds per-surface runtime translation overlays managed by package i18n.
+	i18nState any
 }
 
 type displayList struct{ values []DisplayInfo }
@@ -279,6 +281,9 @@ func newEnv(cx *Scope, app *Env) *Env {
 	}, Geometry.Equal)
 	e.language = NewMemo(cx, func() string {
 		locale := e.Locale()
+		if match := surfaceLanguageMatch.Load(); match != nil {
+			return (*match)(e.owner, locale)
+		}
 		if match := languageMatch.Load(); match != nil {
 			return (*match)(locale)
 		}
@@ -1042,17 +1047,65 @@ func (t *Tree) shownLanguage() string {
 	return e.locale.GetUntracked()
 }
 
-var languageMatch atomic.Pointer[func(locale string) string]
+var (
+	languageMatch        atomic.Pointer[func(locale string) string]
+	surfaceLanguageMatch atomic.Pointer[func(cx *Scope, locale string) string]
+)
 
 // SetLanguageMatch sets how the language the app shows follows its
 // locale: package i18n's SetApp sets its catalog's match, nil none. It is
 // set as the program initializes, for every app it runs.
 func SetLanguageMatch(match func(locale string) string) {
+	surfaceLanguageMatch.Store(nil)
 	if match == nil {
 		languageMatch.Store(nil)
 		return
 	}
 	languageMatch.Store(&match)
+}
+
+// SetSurfaceLanguageMatch sets how the language each surface shows follows
+// its locale: package i18n's SetApp sets its catalog's per-surface match,
+// nil none. The callback receives the surface's root scope so runtime
+// translations merged into one surface reactively update that surface's
+// matched language without affecting other surfaces.
+func SetSurfaceLanguageMatch(match func(cx *Scope, locale string) string) {
+	languageMatch.Store(nil)
+	if match == nil {
+		surfaceLanguageMatch.Store(nil)
+		return
+	}
+	surfaceLanguageMatch.Store(&match)
+}
+
+// I18nState returns the per-surface state stored on e by package i18n,
+// calling init with the surface's root scope on first use if non-nil.
+func (e *Env) I18nState(init func(owner *Scope) any) any {
+	if e == nil {
+		return nil
+	}
+	if e.i18nState == nil && init != nil {
+		if e.owner != nil && e.owner.rt != nil {
+			rt := e.owner.rt
+			prev := rt.owner
+			rt.owner = e.owner
+			defer func() { rt.owner = prev }()
+		}
+		e.i18nState = init(e.owner)
+	}
+	return e.i18nState
+}
+
+// NotifyLanguageChanged marks e's surface changed so the next commit
+// re-checks its shown language and layout direction. Package i18n calls it
+// after merging runtime translations into a surface.
+func (e *Env) NotifyLanguageChanged() {
+	if e == nil || e.owner == nil {
+		return
+	}
+	if t := e.owner.tree(); t != nil {
+		t.changed = true
+	}
 }
 
 // SetLocale makes the app run in locale, a BCP 47 tag, whatever the

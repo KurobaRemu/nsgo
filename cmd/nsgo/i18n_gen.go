@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/nsgo-dev/nsgo/internal/icumsg"
 )
 
 // generate writes catalog_gen.go for c: a function per message, which
@@ -54,11 +56,19 @@ func (c *catalog) generate() ([]byte, error) {
 	g.p("type Messages struct {")
 	g.p("\tlang, hc string")
 	g.p("\tmark     bool")
+	g.p("\toverlay  *i18n.Overlay")
 	g.p("}")
 	g.p("")
 	g.p("// In returns the messages in the catalog's language that suits locale")
 	g.p("// best, as zh-Hant suits zh-TW, else in the source language.")
 	g.p("func In(locale string) Messages { return Messages{lang: Catalog.Match(locale)} }")
+	g.p("")
+	g.p("// In returns the messages in the catalog's language that suits locale")
+	g.p("// best, keeping msgs's surface overrides and hour cycle.")
+	g.p("func (msgs Messages) In(locale string) Messages {")
+	g.p("\tmsgs.lang = Catalog.MatchOverlay(msgs.overlay, locale)")
+	g.p("\treturn msgs")
+	g.p("}")
 	g.p("")
 	g.p("// For returns the messages in the language the app shows under cx")
 	g.p("// (i18n.Language), their times as the user reads them; a binding that")
@@ -66,9 +76,12 @@ func (c *catalog) generate() ([]byte, error) {
 	g.p("//")
 	g.p("//go:noinline")
 	g.p("func For(cx *core.Scope) Messages {")
-	g.p("\tmsgs := In(i18n.Language(cx))")
-	g.p("\tmsgs.hc = cx.Env().LocaleSettings().HourCycle")
-	g.p("\treturn msgs")
+	g.p("\toverlay := Catalog.Overlay(cx)")
+	g.p("\treturn Messages{")
+	g.p("\t\tlang:    Catalog.MatchFor(cx, i18n.Language(cx)),")
+	g.p("\t\thc:      cx.Env().LocaleSettings().HourCycle,")
+	g.p("\t\toverlay: overlay,")
+	g.p("\t}")
 	g.p("}")
 	g.p("")
 	g.p("// Parameters names the parameters of each message that has some, by")
@@ -206,12 +219,28 @@ func (c *catalog) generate() ([]byte, error) {
 		g.p("\t}")
 		g.p("\tst := suppliedTexts.Load()")
 		g.p("\tfor lang := msgs.lang; ; lang = i18n.Parent(lang) {")
-		g.p("\t\tif st != nil {")
-		g.p("\t\t\tif t := (*st)[lang]; t != nil && t[i] != \"\" {")
-		g.p("\t\t\t\treturn t[i]")
+		g.p("\t\tif lang != \"\" {")
+		g.p("\t\t\tif msgs.overlay != nil {")
+		g.p("\t\t\t\tif s, ok := msgs.overlay.Text(lang, keyOfText[i]); ok {")
+		g.p("\t\t\t\t\treturn s")
+		g.p("\t\t\t\t}")
 		g.p("\t\t\t}")
-		g.p("\t\t}")
-		g.p("\t\tif lang == \"\" {")
+		g.p("\t\t\tif st != nil {")
+		g.p("\t\t\t\tif t := (*st)[lang]; t != nil && t[i] != \"\" {")
+		g.p("\t\t\t\t\treturn t[i]")
+		g.p("\t\t\t\t}")
+		g.p("\t\t\t}")
+		g.p("\t\t} else {")
+		g.p("\t\t\tif msgs.overlay != nil {")
+		g.p("\t\t\t\tif s, ok := msgs.overlay.Text(Source, keyOfText[i]); ok {")
+		g.p("\t\t\t\t\treturn s")
+		g.p("\t\t\t\t}")
+		g.p("\t\t\t}")
+		g.p("\t\t\tif st != nil {")
+		g.p("\t\t\t\tif t := (*st)[Source]; t != nil && t[i] != \"\" {")
+		g.p("\t\t\t\t\treturn t[i]")
+		g.p("\t\t\t\t}")
+		g.p("\t\t\t}")
 		g.p("\t\t\treturn %s.At(i)", textsName(c.source))
 		g.p("\t\t}")
 		g.p("\t\tif t := texts(lang); t != nil {")
@@ -227,7 +256,35 @@ func (c *catalog) generate() ([]byte, error) {
 		g.p("//")
 		g.p("//go:noinline")
 		g.p("func textFor(cx *core.Scope, i int) string {")
-		g.p("\treturn In(i18n.Language(cx)).text(i)")
+		g.p("\toverlay := Catalog.Overlay(cx)")
+		g.p("\treturn Messages{lang: Catalog.MatchFor(cx, i18n.Language(cx)), overlay: overlay}.text(i)")
+		g.p("}")
+		g.p("")
+	}
+	if len(c.keys) > 0 {
+		g.p("// Register the catalog's message schema for runtime partial merges.")
+		g.p("func init() {")
+		textArg := "nil"
+		if len(index) > 0 {
+			textArg = "keyOfText[:]"
+		}
+		if len(index) == len(c.keys) {
+			g.p("\tCatalog.Define(%s)", textArg)
+		} else {
+			g.p("\tCatalog.Define(%s,", textArg)
+			for _, key := range c.keys {
+				params := c.params[key]
+				if len(params) == 0 {
+					continue
+				}
+				var ps []string
+				for _, p := range params {
+					ps = append(ps, fmt.Sprintf("{Name: %q, Kind: %s}", p.name, paramKindExpr(p.typ)))
+				}
+				g.p("\t\ti18n.MessageSpec{Key: %q, Params: []i18n.Param{%s}},", key, strings.Join(ps, ", "))
+			}
+			g.p("\t)")
+		}
 		g.p("}")
 		g.p("")
 	}
@@ -322,9 +379,27 @@ func (c *catalog) generate() ([]byte, error) {
 		g.p("\t}")
 		g.p("\ts := supplied.Load()")
 		g.p("\tfor lang := msgs.lang; ; lang = i18n.Parent(lang) {")
-		g.p("\t\tif s != nil {")
-		g.p("\t\t\tif f := (*s)[lang].%s; f != nil {", name)
-		g.p("\t\t\t\treturn f(%s)", translationArguments(params))
+		g.p("\t\tif lang != \"\" {")
+		g.p("\t\t\tif msgs.overlay != nil {")
+		g.p("\t\t\t\tif t, ok := msgs.overlay.Format(lang, msgs.hc, %q, %s); ok {", key, arguments(params))
+		g.p("\t\t\t\t\treturn t")
+		g.p("\t\t\t\t}")
+		g.p("\t\t\t}")
+		g.p("\t\t\tif s != nil {")
+		g.p("\t\t\t\tif f := (*s)[lang].%s; f != nil {", name)
+		g.p("\t\t\t\t\treturn f(%s)", translationArguments(params))
+		g.p("\t\t\t\t}")
+		g.p("\t\t\t}")
+		g.p("\t\t} else {")
+		g.p("\t\t\tif msgs.overlay != nil {")
+		g.p("\t\t\t\tif t, ok := msgs.overlay.Format(Source, msgs.hc, %q, %s); ok {", key, arguments(params))
+		g.p("\t\t\t\t\treturn t")
+		g.p("\t\t\t\t}")
+		g.p("\t\t\t}")
+		g.p("\t\t\tif s != nil {")
+		g.p("\t\t\t\tif f := (*s)[Source].%s; f != nil {", name)
+		g.p("\t\t\t\t\treturn f(%s)", translationArguments(params))
+		g.p("\t\t\t\t}")
 		g.p("\t\t\t}")
 		g.p("\t\t}")
 		g.p("\t\tswitch lang {")
@@ -496,7 +571,7 @@ func (g *goWriter) use(importPath string) string {
 }
 
 // say writes the statements that return parts, a message in lang.
-func (g *goWriter) say(parts []msgPart, lang string, params []param, indent string) {
+func (g *goWriter) say(parts []icumsg.Part, lang string, params []param, indent string) {
 	if !branches(parts) {
 		var terms []string
 		for _, part := range parts {
@@ -522,21 +597,21 @@ type counted struct {
 }
 
 // write writes the statements adding parts to b.
-func (g *goWriter) write(parts []msgPart, lang string, params []param, pound *counted, indent string) {
+func (g *goWriter) write(parts []icumsg.Part, lang string, params []param, pound *counted, indent string) {
 	for _, part := range parts {
-		ch, ok := part.(msgChoice)
+		ch, ok := part.(icumsg.Choice)
 		if !ok {
 			g.p("%sb.WriteString(%s)", indent, g.term(part, lang, params, pound))
 			continue
 		}
-		p := findParam(params, ch.name)
+		p := findParam(params, ch.Name)
 		v := p.ident()
-		if ch.kind == "select" {
+		if ch.Kind == "select" {
 			g.p("%sswitch %s {", indent, v)
-			for _, c := range ch.cases {
-				if c.key != "other" {
-					g.p("%scase %q:", indent, c.key)
-					g.write(c.parts, lang, params, pound, indent+"\t")
+			for _, c := range ch.Cases {
+				if c.Key != "other" {
+					g.p("%scase %q:", indent, c.Key)
+					g.write(c.Parts, lang, params, pound, indent+"\t")
 				}
 			}
 			g.p("%sdefault:", indent)
@@ -548,14 +623,14 @@ func (g *goWriter) write(parts []msgPart, lang string, params []param, pound *co
 		if p.typ == "int" {
 			num = "float64(" + v + ")"
 		}
-		inner := &counted{expr: num, offset: ch.offset}
+		inner := &counted{expr: num, offset: ch.Offset}
 		rule := "Cardinal"
-		if ch.kind == "selectordinal" {
+		if ch.Kind == "selectordinal" {
 			rule = "Ordinal"
 		}
-		var exact []msgCase
-		for _, c := range ch.cases {
-			if strings.HasPrefix(c.key, "=") {
+		var exact []icumsg.Case
+		for _, c := range ch.Cases {
+			if strings.HasPrefix(c.Key, "=") {
 				exact = append(exact, c)
 			}
 		}
@@ -563,22 +638,22 @@ func (g *goWriter) write(parts []msgPart, lang string, params []param, pound *co
 		if len(exact) > 0 {
 			g.p("%sswitch {", indent)
 			for _, c := range exact {
-				n, _ := strconv.ParseFloat(c.key[1:], 64)
+				n, _ := strconv.ParseFloat(c.Key[1:], 64)
 				lhs := v
 				if p.typ == "int" && n != math.Trunc(n) {
 					lhs = num
 				}
 				g.p("%scase %s == %s:", indent, lhs, strconv.FormatFloat(n, 'f', -1, 64))
-				g.write(c.parts, lang, params, inner, indent+"\t")
+				g.write(c.Parts, lang, params, inner, indent+"\t")
 			}
 			g.p("%sdefault:", indent)
 			in = indent + "\t"
 		}
 		g.p("%sswitch i18n.%s(%q, %s) {", in, rule, lang, inner.value())
-		for _, c := range ch.cases {
-			if c.key != "other" && !strings.HasPrefix(c.key, "=") {
-				g.p("%scase i18n.%s:", in, strings.ToUpper(c.key[:1])+c.key[1:])
-				g.write(c.parts, lang, params, inner, in+"\t")
+		for _, c := range ch.Cases {
+			if c.Key != "other" && !strings.HasPrefix(c.Key, "=") {
+				g.p("%scase i18n.%s:", in, strings.ToUpper(c.Key[:1])+c.Key[1:])
+				g.write(c.Parts, lang, params, inner, in+"\t")
 			}
 		}
 		g.p("%sdefault:", in)
@@ -598,8 +673,8 @@ func (c *counted) value() string {
 }
 
 // term is the expression of a part that is not a choice.
-func (g *goWriter) term(part msgPart, lang string, params []param, pound *counted) string {
-	if t, ok := part.(msgText); ok {
+func (g *goWriter) term(part icumsg.Part, lang string, params []param, pound *counted) string {
+	if t, ok := part.(icumsg.Text); ok {
 		return strconv.Quote(string(t))
 	}
 	e := g.argTerm(part, lang, params, pound)
@@ -610,12 +685,12 @@ func (g *goWriter) term(part msgPart, lang string, params []param, pound *counte
 }
 
 // argTerm is the expression of what an argument or # writes.
-func (g *goWriter) argTerm(part msgPart, lang string, params []param, pound *counted) string {
+func (g *goWriter) argTerm(part icumsg.Part, lang string, params []param, pound *counted) string {
 	switch part := part.(type) {
-	case msgPound:
+	case icumsg.Pound:
 		return fmt.Sprintf("i18n.FormatNumber(%q, %s)", lang, pound.value())
-	case msgArg:
-		p := findParam(params, part.name)
+	case icumsg.Arg:
+		p := findParam(params, part.Name)
 		v := p.ident()
 		num := v
 		if p.typ == "int" {
@@ -624,12 +699,12 @@ func (g *goWriter) argTerm(part msgPart, lang string, params []param, pound *cou
 		switch {
 		case p.typ == "time.Time":
 			return fmt.Sprintf("i18n.FormatDate(msgs.dated(%q), %s, %s)", lang, v, dateOptions(part))
-		case part.style == "integer":
+		case part.Style == "integer":
 			return fmt.Sprintf("i18n.FormatInteger(%q, %s)", lang, num)
-		case part.style == "percent":
+		case part.Style == "percent":
 			return fmt.Sprintf("i18n.FormatPercent(%q, %s)", lang, num)
-		case strings.HasPrefix(part.style, "::"):
-			return fmt.Sprintf("i18n.FormatNumberSkeleton(%q, %s, %q)", lang, num, strings.TrimSpace(part.style[2:]))
+		case strings.HasPrefix(part.Style, "::"):
+			return fmt.Sprintf("i18n.FormatNumberSkeleton(%q, %s, %q)", lang, num, strings.TrimSpace(part.Style[2:]))
 		case p.typ == "int" || p.typ == "float64":
 			return fmt.Sprintf("i18n.FormatNumber(%q, %s)", lang, num)
 		case p.typ == "any":
@@ -643,12 +718,12 @@ func (g *goWriter) argTerm(part msgPart, lang string, params []param, pound *cou
 
 // dateOptions is the i18n.DateOptions of a date or time argument: by
 // style or skeleton, and a plain {t} as a short date and time.
-func dateOptions(a msgArg) string {
-	if skel, ok := strings.CutPrefix(a.style, "::"); ok {
+func dateOptions(a icumsg.Arg) string {
+	if skel, ok := strings.CutPrefix(a.Style, "::"); ok {
 		return fmt.Sprintf("i18n.DateOptions{Skeleton: %q}", strings.TrimSpace(skel))
 	}
-	style := map[string]string{"short": "i18n.ShortStyle", "medium": "i18n.MediumStyle", "long": "i18n.LongStyle", "full": "i18n.FullStyle", "": "i18n.MediumStyle"}[a.style]
-	switch a.kind {
+	style := map[string]string{"short": "i18n.ShortStyle", "medium": "i18n.MediumStyle", "long": "i18n.LongStyle", "full": "i18n.FullStyle", "": "i18n.MediumStyle"}[a.Style]
+	switch a.Kind {
 	case "date":
 		return "i18n.DateOptions{Date: " + style + "}"
 	case "time":
@@ -668,29 +743,24 @@ func textsName(lang string) string {
 	return b.String()
 }
 
-func caseParts(ch msgChoice, key string) []msgPart {
-	for _, c := range ch.cases {
-		if c.key == key {
-			return c.parts
+func caseParts(ch icumsg.Choice, key string) []icumsg.Part {
+	for _, c := range ch.Cases {
+		if c.Key == key {
+			return c.Parts
 		}
 	}
 	return nil
 }
 
 // constantText is a message without arguments: its text.
-func constantText(parts []msgPart) string {
-	var b strings.Builder
-	for _, p := range parts {
-		if t, ok := p.(msgText); ok {
-			b.WriteString(string(t))
-		}
-	}
-	return b.String()
+func constantText(parts []icumsg.Part) string {
+	s, _ := icumsg.ConstantText(parts)
+	return s
 }
 
 // branches reports whether a message has a choice.
-func branches(parts []msgPart) bool {
-	return slices.ContainsFunc(parts, func(p msgPart) bool { _, ok := p.(msgChoice); return ok })
+func branches(parts []icumsg.Part) bool {
+	return slices.ContainsFunc(parts, func(p icumsg.Part) bool { _, ok := p.(icumsg.Choice); return ok })
 }
 
 func findParam(params []param, name string) param {
@@ -848,4 +918,19 @@ func describeLanguages(langs []string) string {
 		s += ", " + strings.Join(rest, ", ")
 	}
 	return s + ", and those other packages supply"
+}
+
+func paramKindExpr(typ string) string {
+	switch typ {
+	case "int":
+		return "i18n.ParamInt"
+	case "float64":
+		return "i18n.ParamFloat"
+	case "time.Time":
+		return "i18n.ParamTime"
+	case "any":
+		return "i18n.ParamAny"
+	default:
+		return "i18n.ParamString"
+	}
 }

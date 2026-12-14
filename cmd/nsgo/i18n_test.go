@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nsgo-dev/nsgo/internal/icumsg"
 )
 
 func TestParseMessage(t *testing.T) {
@@ -29,7 +31,7 @@ func TestParseMessage(t *testing.T) {
 		"{d, date, short} {d, time} {d, date, ::yMMMd}":                                           `[arg d date short text " " arg d time text " " arg d date ::yMMMd]`,
 		"{n, number, ::.00 group-off}":                                                            `[arg n number ::.00 group-off]`,
 	} {
-		parts, err := parseMessage(src)
+		parts, err := icumsg.Parse(src)
 		if err != nil {
 			t.Errorf("%q: %v", src, err)
 			continue
@@ -48,26 +50,26 @@ func TestParseMessage(t *testing.T) {
 		"a } b":                                  "unexpected }",
 		"{n, plural, one {x} one {y} other {z}}": "twice",
 	} {
-		if _, err := parseMessage(src); err == nil || !strings.Contains(err.Error(), want) {
+		if _, err := icumsg.Parse(src); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%q: error %v, want one saying %q", src, err, want)
 		}
 	}
 }
 
-func dumpParts(parts []msgPart) string {
+func dumpParts(parts []icumsg.Part) string {
 	var out []string
 	for _, p := range parts {
 		switch p := p.(type) {
-		case msgText:
+		case icumsg.Text:
 			out = append(out, "text "+strconvQuote(string(p)))
-		case msgPound:
+		case icumsg.Pound:
 			out = append(out, "pound")
-		case msgArg:
-			out = append(out, strings.TrimSpace("arg "+p.name+" "+p.kind+" "+p.style))
-		case msgChoice:
-			s := p.kind + " " + p.name
-			for _, c := range p.cases {
-				s += " " + c.key + dumpParts(c.parts)
+		case icumsg.Arg:
+			out = append(out, strings.TrimSpace("arg "+p.Name+" "+p.Kind+" "+p.Style))
+		case icumsg.Choice:
+			s := p.Kind + " " + p.Name
+			for _, c := range p.Cases {
+				s += " " + c.Key + dumpParts(c.Parts)
 			}
 			out = append(out, s)
 		}
@@ -376,6 +378,7 @@ github.com/nsgo-dev/nsgo/base/locales:
 		"app_test.go": `package app
 
 import (
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -383,6 +386,7 @@ import (
 	"example.com/app/locales"
 	baselocales "github.com/nsgo-dev/nsgo/base/locales"
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/i18n"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 )
 
@@ -531,6 +535,97 @@ func TestSupplyConcurrent(t *testing.T) {
 	}
 	if got := locales.In("qaa").Greeting("Ada"); got != "QAA Ada" {
 		t.Errorf("In(qaa).Greeting(Ada) = %q", got)
+	}
+}
+
+func TestRuntimePartialMerge(t *testing.T) {
+	var scope1, scope2 *core.Scope
+	app1 := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		scope1 = cx
+		return core.View{Children: []core.Node{
+			core.Text{TestID: "quoted", ContentFunc: func() string { return locales.Quoted(cx) }},
+			core.Text{TestID: "greeting", ContentFunc: func() string { return locales.Greeting(cx, "Ada") }},
+			core.Text{TestID: "files", ContentFunc: func() string { return locales.FilesSelected(cx, 2) }},
+			core.Text{TestID: "due", ContentFunc: func() string { return locales.Due(cx, time.Date(2026, 1, 5, 13, 7, 0, 0, time.UTC)) }},
+			core.Text{TestID: "in-fr", ContentFunc: func() string { return locales.For(cx).In("fr").Quoted() }},
+		}}
+	}, nsgotest.Environment(core.Environment{Locale: "de-DE", LocaleSettings: core.LocaleSettings{HourCycle: "h23"}}))
+	app2 := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		scope2 = cx
+		return core.View{Children: []core.Node{
+			core.Text{TestID: "quoted", ContentFunc: func() string { return locales.Quoted(cx) }},
+			core.Text{TestID: "greeting", ContentFunc: func() string { return locales.Greeting(cx, "Ada") }},
+		}}
+	}, nsgotest.Environment(core.Environment{Locale: "de-DE"}))
+
+	var err error
+	app1.Post(func() {
+		err = locales.Catalog.Merge(scope1, "de", map[string]string{
+			"greeting":      "Servus, {name}!",
+			"filesSelected": "{count, plural, =0 {Keine} one {# Datei} other {# Dateien (neu)}}",
+		})
+	})
+	app1.Settle()
+	if err != nil {
+		t.Fatalf("Merge(de): %v", err)
+	}
+	if got := app1.Find("id:greeting").Text; got != "Servus, Ada!" {
+		t.Errorf("app1 greeting = %q, want Servus, Ada!", got)
+	}
+	if got := app1.Find("id:files").Text; got != "2 Dateien (neu)" {
+		t.Errorf("app1 files = %q, want 2 Dateien (neu)", got)
+	}
+	if got := app2.Find("id:greeting").Text; got != "Hallo, Ada!" {
+		t.Errorf("app2 greeting = %q, want Hallo, Ada!", got)
+	}
+
+	// Merge partial new locale "fr" on surface 1 and verify For(cx).In("fr") and fallback.
+	app1.Post(func() {
+		err = locales.Catalog.Merge(scope1, "fr", map[string]string{
+			"quoted": "Français",
+			"due":    "Le {d, date, medium} à {d, time, short}",
+		})
+	})
+	app1.Settle()
+	if err != nil {
+		t.Fatalf("Merge(fr): %v", err)
+	}
+	if got := app1.Find("id:in-fr").Text; got != "Français" {
+		t.Errorf("app1 For(cx).In(fr).Quoted = %q, want Français", got)
+	}
+	if !slices.Contains(locales.Catalog.LanguagesFor(scope1), "fr") {
+		t.Errorf("scope1 LanguagesFor missing fr: %v", locales.Catalog.LanguagesFor(scope1))
+	}
+	if slices.Contains(locales.Catalog.LanguagesFor(scope2), "fr") {
+		t.Errorf("scope2 LanguagesFor unexpectedly contains fr: %v", locales.Catalog.LanguagesFor(scope2))
+	}
+	app1.Post(func() { scope1.SetLocale("fr") })
+	app1.Settle()
+	if got := app1.Find("id:quoted").Text; got != "Français" {
+		t.Errorf("app1 fr quoted = %q, want Français", got)
+	}
+	if got := app1.Find("id:greeting").Text; got != "Hello, Ada!" {
+		t.Errorf("app1 fr greeting fallback = %q, want Hello, Ada!", got)
+	}
+	wantDue := "Le " + i18n.FormatDate("fr-u-hc-h23", time.Date(2026, 1, 5, 13, 7, 0, 0, time.UTC), i18n.DateOptions{Date: i18n.MediumStyle}) +
+		" à " + i18n.FormatDate("fr-u-hc-h23", time.Date(2026, 1, 5, 13, 7, 0, 0, time.UTC), i18n.DateOptions{Time: i18n.ShortStyle})
+	if got := app1.Find("id:due").Text; got != wantDue {
+		t.Errorf("app1 fr due = %q, want %q", got, wantDue)
+	}
+
+	// Atomic rejection on invalid placeholder leaves "fr" unchanged.
+	app1.Post(func() {
+		err = locales.Catalog.Merge(scope1, "fr", map[string]string{
+			"quoted":   "ShouldNotApply",
+			"greeting": "{name, number}",
+		})
+	})
+	app1.Settle()
+	if err == nil {
+		t.Fatal("expected error for incompatible placeholder")
+	}
+	if got := app1.Find("id:quoted").Text; got != "Français" {
+		t.Errorf("app1 quoted mutated to %q after rejected merge", got)
 	}
 }
 `,
