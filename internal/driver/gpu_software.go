@@ -4598,7 +4598,11 @@ func (vm *irVM) evalPtr(e shaderir.Expr) *irVal {
 	case shaderir.Index:
 		base := vm.evalPtr(e.Exprs[0])
 		if base != nil && base.typ.Main == shaderir.Array {
-			idx := int(vm.evalExpr(e.Exprs[1]).i[0])
+			idxVal := vm.evalExpr(e.Exprs[1])
+			idx := int(idxVal.i[0])
+			if idxVal.typ.Main == shaderir.Uint {
+				idx = int(idxVal.u[0])
+			}
 			if idx >= 0 && idx < len(base.fields) {
 				return &base.fields[idx]
 			}
