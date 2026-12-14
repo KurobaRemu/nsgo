@@ -1815,6 +1815,7 @@ const (
 // rounded parent cuts off would take clicks, hovers and wheels outside
 // what is drawn of it. The view actually under the pointer gets them.
 func shieldCallback(controller, event, data uintptr) int32 {
+	fromPopup := overlayPopups[data] != nil
 	w := windowOf(data)
 	if w == nil || w.closing.Load() {
 		return 0
@@ -1824,10 +1825,14 @@ func shieldCallback(controller, event, data uintptr) int32 {
 	}
 	w.currentEvent = event
 	defer func() { w.currentEvent = 0 }()
-	return boolInt(w.shield(event))
+	return boolInt(w.shieldEvent(event, fromPopup))
 }
 
 func (w *window) shield(event uintptr) bool {
+	return w.shieldEvent(event, false)
+}
+
+func (w *window) shieldEvent(event uintptr, fromPopup bool) bool {
 	typ := gdkEventGetEventType(event)
 	if typ == gdkTouchBegin {
 		w.engine.InputModality(driver.ModalityPointer)
@@ -1840,21 +1845,22 @@ func (w *window) shield(event uintptr) bool {
 	if typ != gdkMotionNotify && typ != gdkButtonPress && typ != gdkButtonRelease && typ != gdkScrollEvent && typ != gdkTouchpadHold {
 		return false
 	}
-	at, ok := w.eventPoint(event)
+	at, popupEv, ok := w.eventPointSource(event)
 	if !ok {
 		if typ == gdkButtonPress {
 			w.engine.InputModality(driver.ModalityPointer)
 		}
 		return false
 	}
-	if typ == gdkButtonPress && !w.shielding &&
+	fromPopup = fromPopup || popupEv
+	if !fromPopup && typ == gdkButtonPress && !w.shielding &&
 		w.beginWindowResize(gdkButtonEventGetButton(event), gdkEventGetDevice(event), at) {
 		w.chrome.altAlone = false
 		w.hideMenuBar()
 		w.lastPointer, w.pressConsumed, w.pressedDown, w.pressFrom, w.panning, w.windowMove, w.dragOut.from = at, true, false, nil, nil, nil, nil
 		return true
 	}
-	if !w.shielding && w.captionPointer(typ, at, gdkButtonEventButton(event, typ)) {
+	if !fromPopup && !w.shielding && w.captionPointer(typ, at, gdkButtonEventButton(event, typ)) {
 		if typ == gdkButtonPress {
 			w.chrome.altAlone = false
 			w.hideMenuBar()
@@ -1869,12 +1875,15 @@ func (w *window) shield(event uintptr) bool {
 		if btn := gtkMouseButton(gdkButtonEventGetButton(event)); btn != driver.MouseButtonNone {
 			mods := modifiers(gdkEventGetModifierState(event))
 			if typ == gdkButtonPress {
-				picked := gtkWidgetPick(w.surface, float64(at.X), float64(at.Y), gtkPickDefault)
-				native := w.nativeAt(picked)
-				if native && w.hostsControls() {
-					if cv := w.controlAt(picked); cv != nil {
-						if root := w.view(w.root); root != nil && hit(root, at, func(*view) bool { return true }) != cv {
-							native = false // clipped native control is shielded
+				native := false
+				if !fromPopup {
+					picked := gtkWidgetPick(w.surface, float64(at.X), float64(at.Y), gtkPickDefault)
+					native = w.nativeAt(picked)
+					if native && w.hostsControls() {
+						if cv := w.controlAt(picked); cv != nil {
+							if root := w.view(w.root); root != nil && hit(root, at, func(*view) bool { return true }) != cv {
+								native = false // clipped native control is shielded
+							}
 						}
 					}
 				}
@@ -1902,7 +1911,7 @@ func (w *window) shield(event uintptr) bool {
 		return false // drags that began in the control stay with it
 	}
 	shielded := false
-	if w.hostsControls() {
+	if !fromPopup && w.hostsControls() {
 		if v := w.controlAt(gtkWidgetPick(w.surface, float64(at.X), float64(at.Y), gtkPickDefault)); v != nil {
 			if root := w.view(w.root); root == nil || hit(root, at, func(*view) bool { return true }) != v {
 				shielded = true
@@ -2025,22 +2034,29 @@ func (w *window) shieldScrollEvent(state uint32, at driver.Point, dx, dy float64
 
 // eventPoint returns where event happened in the surface's points.
 func (w *window) eventPoint(event uintptr) (driver.Point, bool) {
+	at, _, ok := w.eventPointSource(event)
+	return at, ok
+}
+
+// eventPointSource returns where event happened in the surface's points and
+// whether it originated on an overlay popup surface.
+func (w *window) eventPointSource(event uintptr) (driver.Point, bool, bool) {
 	if at, ok := w.popupAt(event); ok {
-		return at, true
+		return at, true, true
 	}
 	var x, y float64
 	if gdkEventGetPosition(event, &x, &y) == 0 {
-		return driver.Point{}, false
+		return driver.Point{}, false, false
 	}
 	native := gtkWidgetGetNative(w.surface)
 	if native == 0 {
-		return driver.Point{}, false
+		return driver.Point{}, false, false
 	}
 	var sx, sy float64
 	gtkNativeGetSurfaceTransform(native, &sx, &sy)
 	var out graphenePoint
 	if gtkWidgetComputePoint(native, w.surface, &graphenePoint{float32(x - sx), float32(y - sy)}, &out) == 0 {
-		return driver.Point{}, false
+		return driver.Point{}, false, false
 	}
-	return driver.Point{X: driver.Points(out.x), Y: driver.Points(out.y)}, true
+	return driver.Point{X: driver.Points(out.x), Y: driver.Points(out.y)}, false, true
 }

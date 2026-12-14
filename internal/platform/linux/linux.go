@@ -233,6 +233,12 @@ type window struct {
 	overlayRoomSent bool
 	// popupGap is what GTK takes of a popover's gap to its box (overlaypopup.go).
 	popupGap int32
+	// popupSurfaceSize and popupSurfaceAt track the surface's allocation
+	// relative to its native window so popups re-present only on real surface
+	// resizes or shifts, not on unrelated commits.
+	popupSurfaceSize driver.Size
+	popupSurfaceAt   graphenePoint
+	popupSurfaceSet  bool
 
 	env    driver.Environment
 	envPin func(driver.Environment) driver.Environment

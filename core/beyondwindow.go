@@ -28,14 +28,15 @@ type overlayRoom struct {
 
 // beyondState is what an overlay shown past the window keeps.
 type beyondState struct {
-	// real is its anchor's box in the root view; anchor and side are
-	// where the platform that places it puts it, as sent
-	// (ViewProps.OverlayAnchor).
+	// real is its anchor's box in the root view; anchor, side and origin are
+	// where the platform that places it puts it, as requested
+	// (ViewProps.OverlayAnchor, ViewProps.OverlaySide).
 	real   Bounds
 	anchor Bounds
 	side   Placement
+	origin Point
 	// placed is where that platform said it went (EventOverlayPlaced),
-	// taken while its anchor and size are those it was placed for.
+	// taken while its anchor and requested side hold.
 	placed *platformPlaced
 	// room is the room that platform had for it beside real anchor roomAt,
 	// when that was less than its size (a list taller than the screen
@@ -46,10 +47,12 @@ type beyondState struct {
 
 // platformPlaced is where a platform placed an overlay.
 type platformPlaced struct {
-	anchor Bounds
-	size   Size
-	origin Point
-	side   Placement
+	anchor     Bounds
+	size       Size
+	origin     Point
+	side       Placement
+	wantSide   Placement
+	wantOrigin Point
 }
 
 // setOverlayRoom applies EventOverlayArea.
@@ -92,7 +95,10 @@ func (t *Tree) overlayPlaced(ev driver.Event) {
 	}
 	b := n.hoist.beyond
 	at := n.hoist.placed
-	placed := &platformPlaced{anchor: b.real, size: at.Bounds.Size, origin: ev.Point, side: Placement(ev.Index)}
+	placed := &platformPlaced{
+		anchor: b.real, size: at.Bounds.Size, origin: ev.Point, side: Placement(ev.Index),
+		wantSide: b.side, wantOrigin: b.origin,
+	}
 	// Less room than its size on an axis: that axis's room, for as long
 	// as the anchor holds (it never grows back there: the platform shows
 	// a smaller overlay whole).
@@ -161,15 +167,36 @@ func beyondArea(room *overlayRoom, margin Points) Bounds {
 }
 
 // placedBy returns where the platform put overlay n, which it places
-// itself, at origin on side of anchor at size, as it said, else origin and
-// side as they are.
+// itself, at origin on side of anchor at size, as it said. When the anchor
+// and requested side hold while the overlay resizes, it keeps the platform's
+// chosen side and shifts the origin to keep the anchor-facing edge fixed
+// until the platform reports the resized placement.
 func placedBy(n *node, anchor Bounds, size Size, origin Point, side Placement) (Point, Placement) {
-	if b := n.hoist.beyond; b != nil {
-		if p := b.placed; p != nil && p.anchor == anchor && p.size == size {
-			return p.origin, p.side
-		}
+	b := n.hoist.beyond
+	if b == nil || b.placed == nil {
+		return origin, side
 	}
-	return origin, side
+	p := b.placed
+	if p.anchor != anchor || p.wantSide != side {
+		return origin, side
+	}
+	if p.size == size {
+		return p.origin, p.side
+	}
+	est := p.origin
+	switch p.side {
+	case PlaceTop:
+		est.X += origin.X - p.wantOrigin.X
+		est.Y += p.size.Height - size.Height
+	case PlaceBottom:
+		est.X += origin.X - p.wantOrigin.X
+	case PlaceLeft:
+		est.X += p.size.Width - size.Width
+		est.Y += origin.Y - p.wantOrigin.Y
+	case PlaceRight:
+		est.Y += origin.Y - p.wantOrigin.Y
+	}
+	return est, p.side
 }
 
 // platformAnchor is the box a platform that places an overlay itself puts
@@ -194,7 +221,7 @@ func platformAnchor(anchor Bounds, origin Point, size Size, side Placement) Boun
 
 // setBeyond marks overlay n shown past the window or not, beside real,
 // and where a platform that places it itself puts it.
-func (t *Tree) setBeyond(n *node, beyond bool, real, anchor Bounds, side Placement) {
+func (t *Tree) setBeyond(n *node, beyond bool, real, anchor Bounds, side Placement, origin Point) {
 	h := n.hoist
 	switch {
 	case !beyond && h.beyond == nil:
@@ -205,11 +232,11 @@ func (t *Tree) setBeyond(n *node, beyond bool, real, anchor Bounds, side Placeme
 		return
 	case h.beyond == nil:
 		h.beyond = &beyondState{}
-	case h.beyond.real == real && h.beyond.anchor == anchor && h.beyond.side == side:
+	case h.beyond.real == real && h.beyond.anchor == anchor && h.beyond.side == side && h.beyond.origin == origin:
 		return
 	}
 	b := h.beyond
-	b.real, b.anchor, b.side = real, anchor, side
+	b.real, b.anchor, b.side, b.origin = real, anchor, side, origin
 	t.mark(n)
 }
 

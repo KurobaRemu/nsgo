@@ -37,7 +37,8 @@ type view struct {
 	props            driver.ViewProps
 	overflow         driver.Bounds // where its children reach outside it (ItemOverflow)
 	deleted          bool
-	allocated        bool // true once place allocated v.widget with a non-empty size
+	allocated        bool         // true once place allocated v.widget with a non-empty size
+	allocOrigin      driver.Point // shownFrame().Origin when place last allocated v.widget
 	// transformedKids is ItemOverflow's Transformed: a child may be drawn transformed, outside overflow.
 	transformedKids bool
 

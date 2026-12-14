@@ -3,6 +3,7 @@
 package linux
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -174,4 +175,301 @@ func TestPopupDrawsTopmostOverlayAboveIt(t *testing.T) {
 	wait("the popover did not draw the Topmost overlay over the menu", func(p *overlayPopup) bool { return len(p.above) == 1 })
 	root.Post(func() { top.Set(false) })
 	wait("the popover kept the Topmost overlay after it went", func(p *overlayPopup) bool { return len(p.above) == 0 })
+}
+
+// TestOverlayPopupFlippedShadowMenuResizeStaysOnFlippedSide reproduces a large
+// shadow context menu anchored near the bottom-right of a 1200x670 window: once
+// the compositor flips it above the anchor, unrelated state updates and
+// clicking an item that resizes the menu to 320x380 must keep it on the flipped
+// side without jumping across the anchor or accumulating horizontal slide into
+// the popover offset.
+func TestOverlayPopupFlippedShadowMenuResizeStaysOnFlippedSide(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	var (
+		mu        sync.Mutex
+		positions []core.OverlayPosition
+		expanded  *core.Signal[bool]
+		hoverTick *core.Signal[int]
+		rootScope *core.Scope
+		ready     = make(chan struct{})
+	)
+	anchor := core.Bounds{Origin: core.Point{X: 1100, Y: 610}}
+	app := func(cx *core.Scope) core.Node {
+		expanded = core.NewSignal(cx, false)
+		hoverTick = core.NewSignal(cx, 0)
+		rootScope = cx
+		close(ready)
+		return core.View{
+			Style: core.Style{Width: core.Pt(1200), Height: core.Pt(670), Background: driver.RGB(0xffffff)},
+			Children: []core.Node{
+				core.Overlay{
+					TestID:       "ctx-menu",
+					AnchorBounds: func() core.Bounds { return anchor },
+					Placement:    core.PlaceBottom,
+					Align:        core.AlignStart,
+					Offset:       4,
+					Margin:       8,
+					StyleFunc: func() core.Style {
+						w, h := core.Points(220), core.Points(300)
+						if expanded.Get() {
+							w, h = 320, 380
+						}
+						bg := driver.RGB(0x2244aa)
+						if hoverTick.Get()%2 == 1 {
+							bg = driver.RGB(0x2255bb)
+						}
+						return core.Style{
+							Width:      core.Pt(w),
+							Height:     core.Pt(h),
+							Background: bg,
+							Shadows:    []core.BoxShadow{{Offset: core.Point{Y: 6}, Blur: 18, Color: driver.RGBA(0x000000, 0.25)}},
+						}
+					},
+					OnPosition: func(p core.OverlayPosition) {
+						mu.Lock()
+						positions = append(positions, p)
+						mu.Unlock()
+					},
+					Children: []core.Node{
+						core.View{
+							TestID:  "toggle-size",
+							OnPress: func(core.PressEvent) { expanded.Set(true) },
+							Style:   core.Style{Position: core.Absolute, Left: core.Pt(10), Top: core.Pt(10), Width: core.Pt(180), Height: core.Pt(40), Background: driver.RGB(0xaa2244)},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	w := startTestWindow(t, app, Options{Title: "nsgo-popup-flip-resize", Width: 1200, Height: 670})
+	<-ready
+
+	var composited bool
+	var popup *overlayPopup
+	var menu *view
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		var told bool
+		w.onLoop(t, func() {
+			composited = popupsEnabled(w.surface)
+			for _, v := range w.views {
+				if v != nil && v.props.TestID == "ctx-menu" {
+					menu = v
+				}
+			}
+			if len(w.overlayPopups) == 1 {
+				popup = w.overlayPopups[0]
+				told = popup.toldSet && popup.node != 0
+			}
+		})
+		if menu != nil && (!composited || told) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("menu popup did not settle (composited=%v menu=%v popup=%v)", composited, menu != nil, popup != nil)
+		}
+	}
+	if !composited {
+		t.Skip("no compositor: overlays stay in the window")
+	}
+
+	// Wait for the core to consume the initial EventOverlayPlaced and settle.
+	var initial core.OverlayPosition
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		var frameOrigin driver.Point
+		var toldOrigin driver.Point
+		w.onLoop(t, func() {
+			frameOrigin = menu.frame.Origin
+			toldOrigin = popup.told.Point
+		})
+		mu.Lock()
+		n := len(positions)
+		if n > 0 {
+			initial = positions[n-1]
+		}
+		mu.Unlock()
+		if n > 0 && frameOrigin == toldOrigin {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("initial placement did not converge: frame=%v told=%v lastPos=%+v", frameOrigin, toldOrigin, initial)
+		}
+	}
+
+	// Verify OverlaySide sent to Linux stays at the requested Bottom even if flipped.
+	w.onLoop(t, func() {
+		if menu.props.OverlaySide != driver.OverlaySideBottom {
+			t.Fatalf("OverlaySide = %d, want requested Bottom(%d)", menu.props.OverlaySide, driver.OverlaySideBottom)
+		}
+	})
+
+	// Trigger an unrelated state update and make sure position does not jump.
+	mu.Lock()
+	positions = nil
+	mu.Unlock()
+	rootScope.Post(func() { hoverTick.Set(1) })
+	time.Sleep(150 * time.Millisecond)
+
+	// Click the item inside the popover to grow the menu from 220x300 to 320x380.
+	w.onLoop(t, func() {
+		var at graphenePoint
+		pt := graphenePoint{float32(menu.frame.Origin.X+50) + popup.offX, float32(menu.frame.Origin.Y+25) + popup.offY}
+		if gtkWidgetComputePoint(popup.painter, popup.popover, &pt, &at) != 0 {
+			pt = at
+		}
+		gesture := gtkGestureClickNew()
+		clickPressedCallback(gesture, 1, float64(pt.x), float64(pt.y), popup.handle)
+		clickReleasedCallback(gesture, 1, float64(pt.x), float64(pt.y), popup.handle)
+		gObjectUnref(gesture)
+	})
+
+	// Wait for the resized 320x380 placement to settle.
+	var resized core.OverlayPosition
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		var frame driver.Bounds
+		var toldOrigin driver.Point
+		w.onLoop(t, func() {
+			frame = menu.frame
+			toldOrigin = popup.told.Point
+		})
+		mu.Lock()
+		n := len(positions)
+		if n > 0 {
+			resized = positions[n-1]
+		}
+		mu.Unlock()
+		if frame.Size == (driver.Size{Width: 320, Height: 380}) && frame.Origin == toldOrigin && n > 0 && resized.Bounds.Size == frame.Size {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("resized menu did not settle: frame=%v told=%v positions=%+v", frame, toldOrigin, positions)
+		}
+	}
+
+	mu.Lock()
+	seen := append([]core.OverlayPosition(nil), positions...)
+	mu.Unlock()
+	t.Logf("initial=%+v resized=%+v seen=%d", initial, resized, len(seen))
+	if initial.Placement == core.PlaceTop {
+		for _, pos := range seen {
+			if pos.Placement != core.PlaceTop {
+				t.Fatalf("flipped menu jumped across anchor during resize: initial=%+v seen=%+v", initial, seen)
+			}
+		}
+		if bottom := resized.Bounds.Origin.Y + resized.Bounds.Size.Height; bottom > anchor.Origin.Y+4 {
+			t.Fatalf("resized flipped menu bottom = %v, want <= anchor.Y (%v) (resized=%+v)", bottom, anchor.Origin.Y, resized)
+		}
+		// Horizontal slide must not be double-applied into gtkPopoverSetOffset:
+		// a 320pt menu on a 1280pt screen anchored at x=1100 should stay near
+		// the right edge (~960), not jump far left.
+		if resized.Bounds.Origin.X < initial.Bounds.Origin.X-120 {
+			t.Fatalf("resized flipped+slid menu drifted left: initial.X=%v resized.X=%v", initial.Bounds.Origin.X, resized.Bounds.Origin.X)
+		}
+	}
+	w.onLoop(t, func() {
+		if popup.node == 0 {
+			t.Fatal("popup lost render node after resize")
+		}
+		dx, dy := popup.drawOffset()
+		if dx != popup.marginX-float32(popup.nodeOrigin.X) || dy != popup.marginY-float32(popup.nodeOrigin.Y) {
+			t.Fatalf("drawOffset (%v, %v) out of sync with nodeOrigin %v", dx, dy, popup.nodeOrigin)
+		}
+	})
+}
+
+// TestOverlayPopupUnflippedShadowMenuStaysBelowAnchor verifies that a large
+// shadow menu opened with ample room below its anchor settles on PlaceBottom
+// flush at anchor.Y+offset (not falsely flipped to PlaceTop or offset by 2*my
+// due to an unconfigured Wayland initial layout).
+func TestOverlayPopupUnflippedShadowMenuStaysBelowAnchor(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	var (
+		mu        sync.Mutex
+		positions []core.OverlayPosition
+	)
+	anchor := core.Bounds{Origin: core.Point{X: 300, Y: 120}}
+	app := func(cx *core.Scope) core.Node {
+		return core.View{
+			Style: core.Style{Width: core.Pt(1200), Height: core.Pt(670), Background: driver.RGB(0xffffff)},
+			Children: []core.Node{
+				core.Overlay{
+					TestID:       "below-menu",
+					AnchorBounds: func() core.Bounds { return anchor },
+					Placement:    core.PlaceBottom,
+					Align:        core.AlignStart,
+					Offset:       4,
+					Margin:       8,
+					Style: core.Style{
+						Width:      core.Pt(220),
+						Height:     core.Pt(300),
+						Background: driver.RGB(0x2244aa),
+						Shadows:    []core.BoxShadow{{Offset: core.Point{Y: 6}, Blur: 18, Color: driver.RGBA(0x000000, 0.25)}},
+					},
+					OnPosition: func(p core.OverlayPosition) {
+						mu.Lock()
+						positions = append(positions, p)
+						mu.Unlock()
+					},
+				},
+			},
+		}
+	}
+
+	w := startTestWindow(t, app, Options{Title: "nsgo-popup-unflipped", Width: 1200, Height: 670})
+
+	var composited bool
+	var popup *overlayPopup
+	var menu *view
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		var settled bool
+		w.onLoop(t, func() {
+			composited = popupsEnabled(w.surface)
+			for _, v := range w.views {
+				if v != nil && v.props.TestID == "below-menu" {
+					menu = v
+				}
+			}
+			if len(w.overlayPopups) == 1 {
+				popup = w.overlayPopups[0]
+				settled = popup.toldSet && menu != nil && menu.frame.Origin == popup.told.Point
+			}
+		})
+		if menu != nil && (!composited || settled) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("unflipped menu did not settle (composited=%v menu=%v popup=%v)", composited, menu != nil, popup != nil)
+		}
+	}
+	if !composited {
+		t.Skip("no compositor: overlays stay in the window")
+	}
+
+	// Give any deferred layout callbacks time to settle.
+	time.Sleep(150 * time.Millisecond)
+
+	var frame driver.Bounds
+	var applied uint8
+	w.onLoop(t, func() {
+		frame = menu.frame
+		applied = popup.appliedSide
+	})
+	mu.Lock()
+	last := positions[len(positions)-1]
+	mu.Unlock()
+	t.Logf("unflipped frame=%+v appliedSide=%d lastPos=%+v", frame, applied, last)
+	if applied != driver.OverlaySideBottom || last.Placement != core.PlaceBottom {
+		t.Fatalf("menu with room below flipped unexpectedly: appliedSide=%d lastPos=%+v", applied, last)
+	}
+	wantY := anchor.Origin.Y + 4
+	if frame.Origin.Y < wantY-6 || frame.Origin.Y > wantY+6 {
+		t.Fatalf("unflipped menu Y = %v, want near %v (frame=%+v)", frame.Origin.Y, wantY, frame)
+	}
+	if frame.Origin.X < anchor.Origin.X-6 || frame.Origin.X > anchor.Origin.X+6 {
+		t.Fatalf("unflipped menu X = %v, want near %v (frame=%+v)", frame.Origin.X, anchor.Origin.X, frame)
+	}
 }

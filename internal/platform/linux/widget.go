@@ -446,6 +446,14 @@ func (w *window) allocateSurface(width, height int32) {
 	}
 	// GTK may have set the surface's input region as it allocated the window.
 	w.input.stale = true
+	var surfAt graphenePoint
+	if w.surface != 0 && gtkWidgetGetNative != nil && gtkWidgetComputePoint != nil {
+		if native := gtkWidgetGetNative(w.surface); native != 0 {
+			gtkWidgetComputePoint(w.surface, native, &graphenePoint{}, &surfAt)
+		}
+	}
+	surfaceMoved := w.popupSurfaceSet && (size != w.popupSurfaceSize || surfAt != w.popupSurfaceAt)
+	w.popupSurfaceSize, w.popupSurfaceAt, w.popupSurfaceSet = size, surfAt, true
 	if size.Width != w.lastWidth || size.Height != w.lastHeight {
 		w.lastWidth, w.lastHeight = size.Width, size.Height
 		if w.engine != nil {
@@ -454,6 +462,9 @@ func (w *window) allocateSurface(width, height int32) {
 	}
 	if root := w.view(w.root); root != nil && root.widget != 0 && gtkWidgetGetParent(root.widget) == w.surface {
 		w.place(root, 0, 0)
+	}
+	if surfaceMoved {
+		w.presentPopups()
 	}
 }
 
@@ -575,6 +586,7 @@ func (w *window) place(v *view, ox, oy float32) {
 	gtkWidgetGetPreferredSize(v.widget, nil, nil)
 	gtkWidgetAllocate(v.widget, width, height, -1, t)
 	v.allocated = width > 0 || height > 0
+	v.allocOrigin = f.Origin
 	if !v.placed {
 		if v.allocNeeded {
 			w.allocateView(v)

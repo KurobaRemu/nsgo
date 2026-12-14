@@ -113,8 +113,8 @@ func TestAPlatformPlacesOverlaysPastTheWindow(t *testing.T) {
 	if n := len(positions); n == 0 || positions[n-1].Placement != PlaceTop {
 		t.Fatalf("positions %+v, want the side the platform put it on", positions)
 	}
-	if got := menu.sentProps().OverlaySide; got != driver.OverlaySideTop {
-		t.Fatalf("the side sent is %d, want the platform's", got)
+	if got := menu.sentProps().OverlaySide; got != driver.OverlaySideBottom {
+		t.Fatalf("the side sent is %d, want the requested side %d", got, driver.OverlaySideBottom)
 	}
 
 	// The screen had room for only 120 points of it there: it is laid out
@@ -176,5 +176,147 @@ func TestOverlayRoomChangeRecomputesRootOverflow(t *testing.T) {
 	h.commit()
 	if got, want := h.tree.view.sent.overflow, (Bounds{Size: Size{Width: 320, Height: 200}}); got != want {
 		t.Fatalf("root overflow after EventOverlayArea = %v, want %v", got, want)
+	}
+}
+
+// When a platform flips (and optionally slides) an overlay, core keeps
+// sending the requested side and unslid anchor box, and preserves the
+// platform's flipped side across same-anchor resizes instead of jumping
+// back across the anchor.
+func TestPlatformPlacedOverlayKeepsFlippedSideOnSameAnchorResize(t *testing.T) {
+	var (
+		width, height *Signal[Points]
+		anchorSig     *Signal[Bounds]
+		positions     []OverlayPosition
+	)
+	h := newHost(t, Size{Width: 1200, Height: 670}, func(cx *Scope) Node {
+		width = NewSignal(cx, Points(220))
+		height = NewSignal(cx, Points(300))
+		anchorSig = NewSignal(cx, Bounds{Origin: Point{X: 1100, Y: 610}})
+		return View{Style: Style{Width: Pt(1200), Height: Pt(670)}, Children: []Node{
+			Overlay{
+				TestID:       "menu",
+				AnchorBounds: anchorSig.Get,
+				Placement:    PlaceBottom,
+				Align:        AlignStart,
+				Offset:       4,
+				Margin:       8,
+				StyleFunc: func() Style {
+					return Style{Width: Pt(width.Get()), Height: Pt(height.Get())}
+				},
+				OnPosition: func(p OverlayPosition) { positions = append(positions, p) },
+			},
+		}}
+	})
+	h.tree.Dispatch(driver.Event{Kind: driver.EventOverlayArea, Index: driver.OverlayPlacedByPlatform,
+		Size: Size{Width: 1280, Height: 720}})
+	h.commit()
+	h.drain()
+	menu := h.find("menu")
+	wantBox := Bounds{Origin: Point{X: 1100, Y: 610}, Size: Size{Width: 220, Height: 4}}
+	if p := menu.sentProps(); p.OverlayAnchor != wantBox || p.OverlaySide != driver.OverlaySideBottom {
+		t.Fatalf("initial props = %+v, want anchor=%v side=%d", p, wantBox, driver.OverlaySideBottom)
+	}
+
+	// Compositor flips vertically to Top and slides horizontally left by 48pt.
+	h.tree.Dispatch(driver.Event{Kind: driver.EventOverlayPlaced, ID: menu.id,
+		Point: Point{X: 1052, Y: 310}, Index: driver.OverlaySideTop, Size: Size{Width: 220, Height: 300}})
+	h.commit()
+	h.drain()
+	if got := menu.frame.Origin; got != (Point{X: 1052, Y: 310}) {
+		t.Fatalf("flipped origin = %v, want (1052, 310)", got)
+	}
+	if p := menu.sentProps(); p.OverlayAnchor != wantBox || p.OverlaySide != driver.OverlaySideBottom {
+		t.Fatalf("after flip props = %+v, want unchanged anchor=%v requested side=%d", p, wantBox, driver.OverlaySideBottom)
+	}
+	if pos := positions[len(positions)-1]; pos.Placement != PlaceTop {
+		t.Fatalf("OnPosition placement = %v, want PlaceTop", pos.Placement)
+	}
+
+	// Click an item that resizes the menu to 320x380 at the same anchor.
+	positions = nil
+	width.Set(320)
+	height.Set(380)
+	h.commit()
+	h.drain()
+	if got, want := menu.frame, (Bounds{Origin: Point{X: 1052, Y: 230}, Size: Size{Width: 320, Height: 380}}); got != want {
+		t.Fatalf("resized frame = %v, want %v (must keep Top and bottom edge at 610)", got, want)
+	}
+	if len(positions) == 0 || positions[len(positions)-1].Placement != PlaceTop {
+		t.Fatalf("OnPosition after resize = %+v, want PlaceTop without jumping to PlaceBottom", positions)
+	}
+	wantResizedBox := Bounds{Origin: Point{X: 1100, Y: 610}, Size: Size{Width: 320, Height: 4}}
+	if p := menu.sentProps(); p.OverlayAnchor != wantResizedBox || p.OverlaySide != driver.OverlaySideBottom {
+		t.Fatalf("after resize props = %+v, want anchor=%v side=%d", p, wantResizedBox, driver.OverlaySideBottom)
+	}
+
+	// Moving to a new anchor resets to the requested side (PlaceBottom).
+	anchorSig.Set(Bounds{Origin: Point{X: 300, Y: 100}})
+	h.commit()
+	h.drain()
+	if got, want := menu.frame.Origin, (Point{X: 300, Y: 104}); got != want {
+		t.Fatalf("moved anchor origin = %v, want %v", got, want)
+	}
+	if pos := positions[len(positions)-1]; pos.Placement != PlaceBottom {
+		t.Fatalf("moved anchor placement = %v, want PlaceBottom", pos.Placement)
+	}
+}
+
+func TestPlatformPlacedOverlayAlignEndAndHorizontalFlipResize(t *testing.T) {
+	var (
+		wRight *Signal[Points]
+		hRight *Signal[Points]
+		wEnd   *Signal[Points]
+	)
+	h := newHost(t, Size{Width: 800, Height: 600}, func(cx *Scope) Node {
+		wRight = NewSignal(cx, Points(200))
+		hRight = NewSignal(cx, Points(100))
+		wEnd = NewSignal(cx, Points(200))
+		return View{Style: Style{Width: Pt(800), Height: Pt(600)}, Children: []Node{
+			Overlay{
+				TestID:       "horiz",
+				AnchorBounds: func() Bounds { return Bounds{Origin: Point{X: 700, Y: 200}, Size: Size{Width: 40, Height: 30}} },
+				Placement:    PlaceRight,
+				Align:        AlignStart,
+				Offset:       4,
+				StyleFunc:    func() Style { return Style{Width: Pt(wRight.Get()), Height: Pt(hRight.Get())} },
+			},
+			Overlay{
+				TestID:       "end",
+				AnchorBounds: func() Bounds { return Bounds{Origin: Point{X: 500, Y: 550}, Size: Size{Width: 100, Height: 20}} },
+				Placement:    PlaceBottom,
+				Align:        AlignEnd,
+				Offset:       4,
+				StyleFunc:    func() Style { return Style{Width: Pt(wEnd.Get()), Height: Pt(200)} },
+			},
+		}}
+	})
+	h.tree.Dispatch(driver.Event{Kind: driver.EventOverlayArea, Index: driver.OverlayPlacedByPlatform,
+		Size: Size{Width: 800, Height: 600}})
+	h.commit()
+	h.drain()
+
+	horiz := h.find("horiz")
+	end := h.find("end")
+	// Flip horiz Right -> Left (right edge at 700, origin X=500).
+	h.tree.Dispatch(driver.Event{Kind: driver.EventOverlayPlaced, ID: horiz.id,
+		Point: Point{X: 500, Y: 200}, Index: driver.OverlaySideLeft, Size: Size{Width: 200, Height: 100}})
+	// Flip end Bottom -> Top (aligned end: origin X=400, Y=350).
+	h.tree.Dispatch(driver.Event{Kind: driver.EventOverlayPlaced, ID: end.id,
+		Point: Point{X: 400, Y: 350}, Index: driver.OverlaySideTop, Size: Size{Width: 200, Height: 200}})
+	h.commit()
+	h.drain()
+
+	wRight.Set(260)
+	hRight.Set(140)
+	wEnd.Set(300)
+	h.commit()
+	h.drain()
+
+	if got, want := horiz.frame.Origin, (Point{X: 440, Y: 200}); got != want {
+		t.Fatalf("horiz flipped Left resized origin = %v, want %v", got, want)
+	}
+	if got, want := end.frame.Origin, (Point{X: 300, Y: 350}); got != want {
+		t.Fatalf("end flipped Top resized origin = %v, want %v", got, want)
 	}
 }

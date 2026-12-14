@@ -118,19 +118,22 @@ type overlayPopup struct {
 	// after this one, as a drag's preview: the popup draws them over its
 	// overlay where they cross it, as the window would.
 	above []uintptr
-	// offset is where the root view's origin is in the painter, and size
-	// the painter's.
+	// offset is where the root view's origin is in the painter for input
+	// mapping, nodeOrigin is the allocated frame origin baked into node when
+	// captureOverlay recorded it, and width/height are the painter's size.
 	offX, offY    float32
+	nodeOrigin    driver.Point
 	width, height int32
 	// marginX and marginY are the room around the frame the popup has.
 	marginX, marginY float32
 	// request is the box and side the popup was last placed against, and
-	// the overlay's size then: placed again only when they change.
-	request     driver.Bounds
-	side        uint8
-	appliedSide uint8
-	size        driver.Size
-	placedOnce  bool
+	// the overlay's size then: placed again only when they or margins change.
+	request      driver.Bounds
+	side         uint8
+	appliedSide  uint8
+	flipAdjusted bool
+	size         driver.Size
+	placedOnce   bool
 	// want is where the core put the overlay as it was last placed.
 	want driver.Point
 	// told is where the core was last told the popup went.
@@ -280,37 +283,108 @@ func (w *window) closePopups() {
 	}
 }
 
-// place puts p against its overlay's box, on the side the core chose,
-// where the core put the overlay, when the box or its size changed.
-func (p *overlayPopup) place() { p.placeAt(nil) }
+// presentPopups re-presents open popups when the parent surface's allocation
+// changes (window resize or chrome shift).
+func (w *window) presentPopups() {
+	if gtkPopoverPresent == nil {
+		return
+	}
+	for _, p := range w.overlayPopups {
+		if p.placedOnce && p.popover != 0 {
+			gtkPopoverPresent(p.popover)
+		}
+	}
+}
 
-// placeAt is place, with the frame at origin when not nil: where the core
-// put it before the platform said where it went.
-func (p *overlayPopup) placeAt(origin *driver.Point) {
+// place puts p against its overlay's box, on the side the core requested,
+// when the box, side, size or shadow margins changed. When the anchor stays
+// the same across a resize, it keeps the side the compositor chose so a
+// flipped popup does not jump back across its anchor.
+func (p *overlayPopup) place() {
 	v := p.v
 	f := v.frame
-	if origin != nil {
-		f.Origin = *origin
-	}
 	mx, my := popupMargin(&v.style)
+	marginChanged := mx != p.marginX || my != p.marginY
 	p.marginX, p.marginY = mx, my
 	offX, offY := mx-float32(f.Origin.X), my-float32(f.Origin.Y)
 	if offX != p.offX || offY != p.offY {
 		p.offX, p.offY = offX, offY
+	}
+	if marginChanged && p.painter != 0 && gtkWidgetQueueDraw != nil {
 		gtkWidgetQueueDraw(p.painter)
 	}
 	width, height := int32(math.Ceil(float64(f.Size.Width)+float64(mx)*2)), int32(math.Ceil(float64(f.Size.Height)+float64(my)*2))
 	if width != p.width || height != p.height {
 		p.width, p.height = width, height
-		gtkWidgetQueueResize(p.painter)
+		if p.painter != 0 && gtkWidgetQueueResize != nil {
+			gtkWidgetQueueResize(p.painter)
+		}
 	}
 	box, side := v.props.OverlayAnchor, v.props.OverlaySide
-	if p.placedOnce && box == p.request && side == p.side && f.Size == p.size {
-		gtkPopoverPresent(p.popover)
+	reapply, appliedSide := p.planPlacement(box, side, f.Size, marginChanged)
+	if !reapply {
 		return
 	}
-	p.placedOnce, p.request, p.side, p.appliedSide, p.size, p.want = true, box, side, side, f.Size, f.Origin
-	p.applyPlacement(box, side, f, mx, my)
+	wantOrigin := popupWantOrigin(box, side, f.Size)
+	p.placedOnce, p.request, p.side, p.appliedSide, p.flipAdjusted, p.size, p.want =
+		true, box, side, appliedSide, false, f.Size, wantOrigin
+	placementFrame := flippedPopupFrame(box, side, appliedSide, driver.Bounds{Origin: wantOrigin, Size: f.Size})
+	p.applyPlacement(box, appliedSide, placementFrame, mx, my)
+}
+
+// planPlacement reports whether p needs to re-apply its popover placement and
+// which side to request, preserving appliedSide across same-anchor resizes.
+func (p *overlayPopup) planPlacement(box driver.Bounds, side uint8, size driver.Size, marginChanged bool) (bool, uint8) {
+	if p.placedOnce && !marginChanged && box == p.request && side == p.side && size == p.size {
+		return false, p.appliedSide
+	}
+	appliedSide := side
+	if p.placedOnce && side == p.side && samePopupAnchor(p.request, box, side, p.size, size) {
+		appliedSide = p.appliedSide
+	}
+	return true, appliedSide
+}
+
+// popupWantOrigin recovers the unslid, unflipped frame origin encoded in
+// OverlayAnchor box for requested side and overlay size.
+func popupWantOrigin(box driver.Bounds, side uint8, size driver.Size) driver.Point {
+	switch side {
+	case driver.OverlaySideTop:
+		return driver.Point{X: box.Origin.X, Y: box.Origin.Y - size.Height}
+	case driver.OverlaySideLeft:
+		return driver.Point{X: box.Origin.X - size.Width, Y: box.Origin.Y}
+	case driver.OverlaySideRight:
+		return driver.Point{X: box.Origin.X + box.Size.Width, Y: box.Origin.Y}
+	default:
+		return driver.Point{X: box.Origin.X, Y: box.Origin.Y + box.Size.Height}
+	}
+}
+
+// samePopupAnchor reports whether newBox represents the same anchor as oldBox
+// on requested side after an overlay resize or shadow-margin update.
+func samePopupAnchor(oldBox, newBox driver.Bounds, side uint8, oldSize, newSize driver.Size) bool {
+	switch side {
+	case driver.OverlaySideLeft, driver.OverlaySideRight:
+		if newBox.Origin.X != oldBox.Origin.X || newBox.Size.Width != oldBox.Size.Width {
+			return false
+		}
+		if newSize.Height == oldSize.Height {
+			return newBox.Origin.Y == oldBox.Origin.Y
+		}
+		dy := newBox.Origin.Y - oldBox.Origin.Y
+		dh := oldSize.Height - newSize.Height
+		return dy >= min(0, dh)-1 && dy <= max(0, dh)+1
+	default:
+		if newBox.Origin.Y != oldBox.Origin.Y || newBox.Size.Height != oldBox.Size.Height {
+			return false
+		}
+		if newSize.Width == oldSize.Width {
+			return newBox.Origin.X == oldBox.Origin.X
+		}
+		dx := newBox.Origin.X - oldBox.Origin.X
+		dw := oldSize.Width - newSize.Width
+		return dx >= min(0, dw)-1 && dx <= max(0, dw)+1
+	}
 }
 
 func (p *overlayPopup) applyPlacement(box driver.Bounds, side uint8, f driver.Bounds, mx, my float32) {
@@ -458,6 +532,13 @@ func (p *overlayPopup) placed(surface uintptr) {
 	if root == nil || w.engine == nil {
 		return
 	}
+	g := gdkPopupGetRectAnchor(surface)
+	if g == 0 {
+		// On Wayland, GTK can emit an initial layout before the compositor
+		// sends xdg_popup.configure; rect_anchor is 0 and the position is
+		// unconfigured, so wait for the configured layout.
+		return
+	}
 	native := gtkWidgetGetNative(w.surface)
 	if native == 0 {
 		return
@@ -476,46 +557,27 @@ func (p *overlayPopup) placed(surface uintptr) {
 	}
 	x := float32(gdkPopupGetPositionX(surface)) + float32(px) + painterAt.x + p.marginX - float32(nx) - rootAt.x
 	y := float32(gdkPopupGetPositionY(surface)) + float32(py) + painterAt.y + p.marginY - float32(ny) - rootAt.y
-	// The side of the box the compositor's rectangle anchor says, a
-	// GdkGravity, which counts from GDK_GRAVITY_NORTH_WEST at 1.
-	const northEast, east, southWest, south, southEast = 3, 6, 7, 8, 9
-	g := gdkPopupGetRectAnchor(surface)
 	f := p.v.frame
-	var side uint8
-	switch p.side {
-	case driver.OverlaySideLeft, driver.OverlaySideRight:
-		side = driver.OverlaySideLeft
-		if g == northEast || g == east || g == southEast {
-			side = driver.OverlaySideRight
-		}
-		if x+float32(f.Size.Width) <= float32(p.request.Origin.X)+1 {
-			side = driver.OverlaySideLeft
-		} else if x >= float32(p.request.Origin.X+p.request.Size.Width)-1 {
-			side = driver.OverlaySideRight
-		}
-	default:
-		side = driver.OverlaySideTop
-		if g == southWest || g == south || g == southEast {
-			side = driver.OverlaySideBottom
-		}
-		if y+float32(f.Size.Height) <= float32(p.request.Origin.Y)+1 {
-			side = driver.OverlaySideTop
-		} else if y >= float32(p.request.Origin.Y+p.request.Size.Height)-1 {
-			side = driver.OverlaySideBottom
-		}
+	side, ok := placedSide(p.side, g, p.request, x, y, f.Size)
+	if !ok {
+		return
 	}
 	// When the compositor flips or slides the popup to the opposite side,
-	// GTK/Wayland keeps the offset we set for the requested side (e.g. a
+	// GTK/Wayland keeps the offset we set for the applied side (e.g. a
 	// negative y offset compensating for shadow margin on bottom pushes a
 	// flipped top popup further upward). Re-apply the placement for the
-	// actual side once so the visible frame stays flush with its anchor.
-	if side != p.appliedSide && p.appliedSide == p.side && (p.marginX > 0 || p.marginY > 0) {
+	// actual side once per placement so the visible frame stays flush with
+	// its anchor without oscillating.
+	if p.shouldFlipReapply(side) {
 		wantSide := p.side
+		req := p.request
+		size := p.size
 		flipped := side
 		p.appliedSide = flipped
+		p.flipAdjusted = true
 		h := p.handle
 		w.post(func() {
-			if q := overlayPopups[h]; q != nil && q.side == wantSide && q.appliedSide == flipped {
+			if q := overlayPopups[h]; q != nil && q.side == wantSide && q.request == req && q.size == size && q.appliedSide == flipped {
 				ff := flippedPopupFrame(q.request, q.side, flipped, driver.Bounds{Origin: q.want, Size: q.size})
 				q.applyPlacement(q.request, flipped, ff, q.marginX, q.marginY)
 			}
@@ -556,8 +618,7 @@ func (p *overlayPopup) placed(surface uintptr) {
 			w.post(func() {
 				if q := overlayPopups[h]; q != nil {
 					q.placedOnce = false
-					want := q.want
-					q.placeAt(&want)
+					q.place()
 				}
 			})
 		}
@@ -635,6 +696,7 @@ func (w *window) captureOverlay(v *view, c, snap uintptr) bool {
 		gskRenderNodeUnref(p.node)
 	}
 	p.node = gtkSnapshotFreeToNode(aside)
+	p.nodeOrigin = p.v.allocOrigin
 	gtkWidgetQueueDraw(p.painter)
 	return true
 }
@@ -710,10 +772,65 @@ func (w *window) popupAt(event uintptr) (driver.Point, bool) {
 	return driver.Point{}, false
 }
 
+// placedSide determines which side of req the compositor placed the popup on
+// from GDK's rect_anchor gravity and the popup's frame position (x, y).
+// It returns ok=false when rectAnchor is 0 (before Wayland configures the
+// popup).
+func placedSide(wantSide uint8, rectAnchor int32, req driver.Bounds, x, y float32, size driver.Size) (uint8, bool) {
+	if rectAnchor == 0 {
+		return 0, false
+	}
+	// The side of the box the compositor's rectangle anchor says, a
+	// GdkGravity, which counts from GDK_GRAVITY_NORTH_WEST at 1.
+	const northEast, east, southWest, south, southEast = 3, 6, 7, 8, 9
+	switch wantSide {
+	case driver.OverlaySideLeft, driver.OverlaySideRight:
+		side := uint8(driver.OverlaySideLeft)
+		if rectAnchor == northEast || rectAnchor == east || rectAnchor == southEast {
+			side = driver.OverlaySideRight
+		}
+		if x+float32(size.Width) <= float32(req.Origin.X)+1 {
+			side = driver.OverlaySideLeft
+		} else if x >= float32(req.Origin.X+req.Size.Width)-1 {
+			side = driver.OverlaySideRight
+		}
+		return side, true
+	default:
+		side := uint8(driver.OverlaySideTop)
+		if rectAnchor == southWest || rectAnchor == south || rectAnchor == southEast {
+			side = driver.OverlaySideBottom
+		}
+		if y+float32(size.Height) <= float32(req.Origin.Y)+1 {
+			side = driver.OverlaySideTop
+		} else if y >= float32(req.Origin.Y+req.Size.Height)-1 {
+			side = driver.OverlaySideBottom
+		}
+		return side, true
+	}
+}
+
+// shouldFlipReapply reports whether a compositor flip to side requires one
+// placement re-application to mirror the shadow margin offset.
+func (p *overlayPopup) shouldFlipReapply(side uint8) bool {
+	return side != p.appliedSide && !p.flipAdjusted && (p.marginX > 0 || p.marginY > 0)
+}
+
+// drawOffset returns the translation that places p.node (recorded when p.v
+// was allocated at p.nodeOrigin) at (p.marginX, p.marginY) inside p.painter.
+func (p *overlayPopup) drawOffset() (float32, float32) {
+	return p.marginX - float32(p.nodeOrigin.X), p.marginY - float32(p.nodeOrigin.Y)
+}
+
 // popupInput returns the window a popup's input controller's data names,
-// with x and y, in the painter, taken into the root view.
+// with x and y, in the popover, taken through its painter into the root view.
 func popupInput(data uintptr, x, y float64) (*window, float64, float64) {
 	if p := overlayPopups[data]; p != nil {
+		if p.popover != 0 && p.painter != 0 && gtkWidgetComputePoint != nil {
+			var at graphenePoint
+			if gtkWidgetComputePoint(p.popover, p.painter, &graphenePoint{float32(x), float32(y)}, &at) != 0 {
+				x, y = float64(at.x), float64(at.y)
+			}
+		}
 		return p.w, x - float64(p.offX), y - float64(p.offY)
 	}
 	return windowOf(data), x, y
@@ -759,8 +876,9 @@ func painterSnapshotCallback(widget, snapshot uintptr) {
 		return
 	}
 	p := r.popup
+	dx, dy := p.drawOffset()
 	gtkSnapshotSave(snapshot)
-	gtkSnapshotTranslate(snapshot, &graphenePoint{p.offX, p.offY})
+	gtkSnapshotTranslate(snapshot, &graphenePoint{dx, dy})
 	gtkSnapshotAppendNode(snapshot, p.node)
 	for _, n := range p.above {
 		gtkSnapshotAppendNode(snapshot, n)
