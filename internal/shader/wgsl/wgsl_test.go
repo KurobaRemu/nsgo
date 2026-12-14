@@ -375,6 +375,33 @@ fn shade(uv: vec2f) -> vec4f {
 	return vec4f(f32(pick(1u)), 0.0, 0.0, 1.0);
 }`,
 		},
+		{
+			name: "condition-less for followed by unreachable statement",
+			src: `
+fn f(x: u32) -> u32 {
+	for (var i = x; ; i++) {
+		if (i > 10u) { return i; }
+	}
+	var dead = 0u;
+}
+fn shade(uv: vec2f) -> vec4f {
+	return vec4f(f32(f(1u)), 0.0, 0.0, 1.0);
+}`,
+		},
+		{
+			name: "condition-less for with unreachable break after unconditional return",
+			src: `
+fn f(x: u32) -> u32 {
+	for (var i = x; ; i++) {
+		if (i % 2u != 0u) { continue; }
+		return i;
+		break;
+	}
+}
+fn shade(uv: vec2f) -> vec4f {
+	return vec4f(f32(f(1u)), 0.0, 0.0, 1.0);
+}`,
+		},
 	}
 	for _, tc := range valid {
 		t.Run("valid/"+tc.name, func(t *testing.T) {
@@ -465,6 +492,21 @@ fn shade(uv: vec2f) -> vec4f { return vec4f(f32(f(0u))); }`,
 fn f(x: u32) -> u32 {
 	for (var i = x; true; i++) {
 		if (i > 10u) { return i; }
+	}
+}
+fn shade(uv: vec2f) -> vec4f { return vec4f(f32(f(0u))); }`,
+			want: "f does not return a value on every path",
+		},
+		{
+			name: "switch case with conditional break before return",
+			src: `
+fn f(x: u32) -> u32 {
+	switch (x) {
+		case 0u: {
+			if (x == 0u) { break; }
+			return 1u;
+		}
+		default: { return 2u; }
 	}
 }
 fn shade(uv: vec2f) -> vec4f { return vec4f(f32(f(0u))); }`,

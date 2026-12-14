@@ -746,49 +746,92 @@ func (c *checker) function(f *fnInfo) shaderir.Func {
 	return shaderir.Func{Index: f.index, InParams: in, Return: f.ret.ir(), Block: top}
 }
 
+type behavior uint8
+
+const (
+	behNext behavior = 1 << iota
+	behReturn
+	behBreak
+	behContinue
+)
+
 // returns reports whether stmts end on every path, as WGSL's behaviors
 // require of a function returning a value.
 func returns(stmts []stmt) bool {
+	return stmtsBehavior(stmts)&behNext == 0
+}
+
+// stmtsBehavior computes WGSL's statement behavior set for stmts.
+func stmtsBehavior(stmts []stmt) behavior {
+	b := behNext
 	for _, st := range stmts {
-		switch s := st.(type) {
-		case *returnStmt:
-			return true
-		case *branchStmt:
-			return s.kind == "discard"
-		case *block:
-			if returns(s.stmts) {
-				return true
-			}
-		case *ifStmt:
-			if s.els != nil && returns(s.then.stmts) && returns([]stmt{s.els}) {
-				return true
-			}
-		case *switchStmt:
-			hasDefault := false
-			allReturn := true
-			for _, cs := range s.cases {
-				hasDefault = hasDefault || cs.hasDefault
-				if !returns(cs.body.stmts) {
-					allReturn = false
-					break
-				}
-			}
-			if hasDefault && allReturn {
-				return true
-			}
-		case *loopStmt:
-			// A loop that never breaks ends only by returning.
-			if s.breakIf == nil && !hasBranch(s.body.stmts, "break", false) {
-				return true
-			}
-		case *forStmt:
-			// A for loop without a condition behaves like loop: only a break targeting it exits normally.
-			if s.cond == nil && !hasBranch(s.body.stmts, "break", false) {
-				return true
-			}
+		if b&behNext == 0 {
+			break
 		}
+		b = (b &^ behNext) | stmtBehavior(st)
 	}
-	return false
+	return b
+}
+
+func stmtBehavior(st stmt) behavior {
+	switch s := st.(type) {
+	case *returnStmt:
+		return behReturn
+	case *branchStmt:
+		switch s.kind {
+		case "break":
+			return behBreak
+		case "continue":
+			return behContinue
+		case "discard":
+			return behReturn
+		}
+		return behNext
+	case *block:
+		return stmtsBehavior(s.stmts)
+	case *ifStmt:
+		b := stmtsBehavior(s.then.stmts)
+		if s.els != nil {
+			return b | stmtsBehavior([]stmt{s.els})
+		}
+		return b | behNext
+	case *switchStmt:
+		var b behavior
+		hasDefault := false
+		for _, cs := range s.cases {
+			hasDefault = hasDefault || cs.hasDefault
+			b |= stmtsBehavior(cs.body.stmts)
+		}
+		if !hasDefault {
+			b |= behNext
+		}
+		if b&behBreak != 0 {
+			b = (b &^ behBreak) | behNext
+		}
+		return b
+	case *loopStmt:
+		body := stmtsBehavior(s.body.stmts)
+		b := body &^ (behNext | behBreak | behContinue)
+		if body&behBreak != 0 {
+			b |= behNext
+		}
+		if s.breakIf != nil && body&(behNext|behContinue) != 0 {
+			b |= behNext
+		}
+		return b
+	case *forStmt:
+		body := stmtsBehavior(s.body.stmts)
+		b := body &^ (behNext | behBreak | behContinue)
+		if s.cond != nil || body&behBreak != 0 {
+			b |= behNext
+		}
+		return b
+	case *whileStmt:
+		body := stmtsBehavior(s.body.stmts)
+		return (body &^ (behBreak | behContinue)) | behNext
+	default:
+		return behNext
+	}
 }
 
 // hasBranch reports whether stmts break or continue the loop or switch
@@ -1199,7 +1242,7 @@ func (c *checker) emitBreak(pos int, out *[]shaderir.Stmt) {
 	if len(flows) == 0 {
 		fail(pos, "break is not in a loop or a switch")
 	}
-	if f := flows[len(flows)-1]; f.kind == flowBody {
+	if f := flows[len(flows)-1]; f.kind == flowBody && f.brk >= 0 {
 		*out = append(*out, assign(local(f.brk, tBool), boolConst(true)))
 	}
 	*out = append(*out, shaderir.Stmt{Type: shaderir.Break})
@@ -1451,16 +1494,20 @@ func (c *checker) loop(cond expr, body *block, update *block, breakIf expr, out 
 	// its declarations.
 	c.push()
 	if tail && hasBranch(body.stmts, "continue", false) {
-		f := &flow{kind: flowBody}
-		f.brk = c.flag(&outer.Stmts)
+		f := &flow{kind: flowBody, brk: -1}
+		if stmtsBehavior(body.stmts)&behBreak != 0 {
+			f.brk = c.flag(&outer.Stmts)
+		}
 		inner := c.newBlock()
 		c.cur.flows = append(c.cur.flows, f)
 		c.stmts(body.stmts, &inner.Stmts)
 		c.cur.flows = c.cur.flows[:len(c.cur.flows)-1]
 		outer.Stmts = append(outer.Stmts, c.onePass(inner))
-		brk := c.newBlock()
-		brk.Stmts = []shaderir.Stmt{{Type: shaderir.Break}}
-		outer.Stmts = append(outer.Stmts, shaderir.Stmt{Type: shaderir.If, Exprs: []shaderir.Expr{local(f.brk, tBool)}, Blocks: []*shaderir.Block{brk}})
+		if f.brk >= 0 {
+			brk := c.newBlock()
+			brk.Stmts = []shaderir.Stmt{{Type: shaderir.Break}}
+			outer.Stmts = append(outer.Stmts, shaderir.Stmt{Type: shaderir.If, Exprs: []shaderir.Expr{local(f.brk, tBool)}, Blocks: []*shaderir.Block{brk}})
+		}
 	} else {
 		c.stmts(body.stmts, &outer.Stmts)
 	}

@@ -3151,6 +3151,66 @@ fn fs_main() -> @location(0) vec4<f32> {
 		t.Fatalf("round-tripped render WGSL does not compile: %v\n%s", err, emittedRender)
 	}
 
+	// Condition-less for and loop with continue + update/continuing must not emit
+	// a spurious outer break flag that breaks WGSL/WebGPU return-path validation.
+	const continueSrc = `
+@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+fn firstEvenAbove(x: u32) -> u32 {
+	for (var i = x; ; i++) {
+		switch (i) {
+			case 0u: { break; }
+			case 1u: { continue; }
+			default: {}
+		}
+		if (i % 2u != 0u) {
+			continue;
+		}
+		if (i > 10u) {
+			return i;
+		}
+	}
+}
+fn firstEvenLoop(x: u32) -> u32 {
+	var i = x;
+	loop {
+		if (i % 2u != 0u) {
+			continue;
+		}
+		if (i > 10u) {
+			return i;
+		}
+		continuing {
+			i++;
+		}
+	}
+}
+fn unreachableBreakAfterReturn(x: u32) -> u32 {
+	for (var i = x; ; i++) {
+		if (i % 2u != 0u) {
+			continue;
+		}
+		return i;
+		break;
+	}
+}
+@compute @workgroup_size(1)
+fn run(@builtin(global_invocation_id) id: vec3<u32>) {
+	let x = data[id.x];
+	data[id.x] = firstEvenAbove(x) + firstEvenLoop(x) + unreachableBreakAfterReturn(x);
+}
+`
+	contProg, err := wgsl.CompilePipeline(continueSrc)
+	if err != nil {
+		t.Fatalf("CompilePipeline(continue): %v", err)
+	}
+	emittedCont, err := irwgsl.CompilePipeline(contProg.IR)
+	if err != nil {
+		t.Fatalf("irwgsl.CompilePipeline(continue): %v", err)
+	}
+	if _, err := wgsl.CompilePipeline(emittedCont); err != nil {
+		t.Fatalf("round-tripped continue WGSL does not compile: %v\n%s", err, emittedCont)
+	}
+
 	// Negative pipeline cases must still be rejected.
 	invalid := []struct {
 		name string
