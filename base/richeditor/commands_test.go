@@ -191,3 +191,102 @@ func TestSplitListItemAtDepthTwo(t *testing.T) {
 	}
 	wantDoc(t, st, doc)
 }
+
+func TestSplitListItemNestedEmptyAppliesAttrs(t *testing.T) {
+	s := taskListSchema(t)
+	nested := s.Node("taskList", nil,
+		taskItemNode(s, true, "child"),
+		taskItemNode(s, false, ""),
+	)
+	doc := taskListDoc(s, s.Node("taskItem", Attrs{"checked": true},
+		p(s, s.Text("parent")),
+		nested,
+	))
+	// Caret inside the empty nested taskItem's paragraph.
+	// doc(0) taskList(1) taskItem(2) p("parent")(3..10) taskList(11) taskItem(12) p("child")(13..19) taskItem(20) p("")(21) -> pos 22
+	var emptyPos int
+	doc.NodesBetween(0, doc.Content.Size, func(n *Node, pos int, _ *Node, _ int) bool {
+		if n.Type.Name == "paragraph" && n.Content.Size == 0 {
+			emptyPos = pos + 1
+		}
+		return true
+	}, 0)
+	if emptyPos == 0 {
+		t.Fatal("empty paragraph position not found")
+	}
+	st := stateAt(t, doc, emptyPos, emptyPos)
+	// Use a non-default checked=true attr to prove itemAttrs is applied rather than schema defaults.
+	st = runSplitListItem(t, st, SplitListItem(s.Nodes["taskItem"], Attrs{"checked": true}))
+	wantDoc(t, st, taskListDoc(s,
+		s.Node("taskItem", Attrs{"checked": true},
+			p(s, s.Text("parent")),
+			s.Node("taskList", nil, taskItemNode(s, true, "child")),
+		),
+		taskItemNode(s, true, ""),
+	))
+}
+
+func TestSplitListItemTaskAttrsUndoRedo(t *testing.T) {
+	cases := []struct {
+		name      string
+		from, to  int
+		wantCheck []bool
+		wantText  []string
+		wantPos   int
+	}{
+		{name: "start with selection", from: 0, to: 3, wantCheck: []bool{false, true}, wantText: []string{"", "bar"}, wantPos: 7},
+		{name: "middle", from: 3, to: 3, wantCheck: []bool{true, false}, wantText: []string{"foo", "bar"}, wantPos: 10},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := taskListSchema(t)
+			doc := taskListDoc(s, taskItemNode(s, true, "foobar"))
+			v := &Session{state: stateAt(t, doc, taskTextStart+tc.from, taskTextStart+tc.to, History(HistoryOptions{}))}
+			if !SplitListItem(s.Nodes["taskItem"], Attrs{"checked": false})(v.State(), v.Dispatch) {
+				t.Fatal("SplitListItem did not apply")
+			}
+			wantTaskItems(t, v.State(), tc.wantCheck, tc.wantText)
+			wantCollapsedSelection(t, v.State(), tc.wantPos)
+			if UndoDepth(v.State()) != 1 {
+				t.Fatalf("undoDepth = %d, want 1", UndoDepth(v.State()))
+			}
+			if !Undo(v.State(), v.Dispatch) {
+				t.Fatal("Undo did not apply")
+			}
+			wantDoc(t, v.State(), doc)
+			if from, to := v.State().Selection.From(), v.State().Selection.To(); from != taskTextStart+tc.from || to != taskTextStart+tc.to {
+				t.Fatalf("after undo selection = [%d,%d], want [%d,%d]", from, to, taskTextStart+tc.from, taskTextStart+tc.to)
+			}
+			if !Redo(v.State(), v.Dispatch) {
+				t.Fatal("Redo did not apply")
+			}
+			wantTaskItems(t, v.State(), tc.wantCheck, tc.wantText)
+			wantCollapsedSelection(t, v.State(), tc.wantPos)
+		})
+	}
+}
+
+func TestSplitListItemOrderedAndBulletLists(t *testing.T) {
+	s := taskListSchema(t)
+	item := s.Nodes["listItem"]
+	li := func(text string) *Node {
+		if text == "" {
+			return s.Node("listItem", nil, p(s))
+		}
+		return s.Node("listItem", nil, p(s, s.Text(text)))
+	}
+	for _, listName := range []string{"bulletList", "orderedList"} {
+		t.Run(listName, func(t *testing.T) {
+			doc := s.Node("doc", nil, s.Node(listName, nil, li("foobar")))
+			// Start split
+			st := runSplitListItem(t, stateAt(t, doc, 3, 3), SplitListItem(item, nil))
+			wantDoc(t, st, s.Node("doc", nil, s.Node(listName, nil, li(""), li("foobar"))))
+			// Middle split
+			st = runSplitListItem(t, stateAt(t, doc, 6, 6), SplitListItem(item, nil))
+			wantDoc(t, st, s.Node("doc", nil, s.Node(listName, nil, li("foo"), li("bar"))))
+			// End split
+			st = runSplitListItem(t, stateAt(t, doc, 9, 9), SplitListItem(item, nil))
+			wantDoc(t, st, s.Node("doc", nil, s.Node(listName, nil, li("foobar"), li(""))))
+		})
+	}
+}

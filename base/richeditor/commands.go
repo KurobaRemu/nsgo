@@ -825,6 +825,10 @@ func SplitListItem(itemType *NodeType, itemAttrs Attrs) Command {
 			if from.Depth <= 3 || from.Node(-3).Type != itemType || from.Index(-2) != from.Node(-2).ChildCount()-1 {
 				return false
 			}
+			nextItem := itemType.CreateAndFill(itemAttrs, nil, nil)
+			if nextItem == nil {
+				return false
+			}
 			if dispatch != nil {
 				wrap := emptyFragment
 				depthBefore := 3
@@ -842,7 +846,7 @@ func SplitListItem(itemType *NodeType, itemAttrs Attrs) Command {
 				} else if from.IndexAfter(-2) < from.Node(-3).ChildCount() {
 					depthAfter = 2
 				}
-				wrap = wrap.Append(FragmentFrom(itemType.CreateAndFill(nil, nil, nil)))
+				wrap = wrap.Append(FragmentFrom(nextItem))
 				start := from.Before(from.Depth - (depthBefore - 1))
 				tr := s.Tr().Replace(start, from.After(-depthAfter), NewSlice(wrap, 4-depthBefore, 0))
 				sel := -1
