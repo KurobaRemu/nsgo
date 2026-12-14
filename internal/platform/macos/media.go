@@ -87,8 +87,95 @@ func nativeView(view any) objc.ID {
 var pasteboardFileURL = "public.file-url"
 
 func (s *surface) acceptFiles() {
-	types := objc.ID(apple.Class("NSArray")).Send(sel("arrayWithObject:"), apple.NSString(pasteboardFileURL))
+	types := objc.ID(apple.Class("NSMutableArray")).Send(sel("array"))
+	types.Send(sel("addObject:"), apple.NSString(pasteboardFileURL))
+	types.Send(sel("addObject:"), apple.NSString(driver.DragValuePasteboardType))
 	s.native.Send(sel("registerForDraggedTypes:"), types)
+}
+
+func (s *surface) activeDragValueType() string {
+	if s.dragValue == nil {
+		return ""
+	}
+	return s.dragValue.Type
+}
+
+// valueDropTarget returns the innermost enabled view at info's location
+// accepting valueType, bounded by the topmost modal, along with its local and
+// page coordinates.
+func (s *surface) valueDropTarget(info objc.ID, valueType string) (*view, driver.Point, driver.Point) {
+	if valueType == "" {
+		return nil, driver.Point{}, driver.Point{}
+	}
+	loc := objc.Send[apple.CGPoint](info, sel("draggingLocation"))
+	up := s.native.Send(selSuperview)
+	if up == 0 {
+		return nil, driver.Point{}, driver.Point{}
+	}
+	p := objc.Send[apple.CGPoint](up, selConvertPoint, loc, objc.ID(0))
+	rawHit = true
+	hit := s.native.Send(sel("hitTest:"), p)
+	rawHit = false
+	var modal objc.ID
+	if n := len(s.modals); n > 0 {
+		modal = s.modals[n-1].native
+	}
+	for n := hit; n != 0 && n != up; n = n.Send(selSuperview) {
+		v := views[n]
+		if v == nil || v.native != n || s.views == nil || int(v.id) >= len(s.views) || s.views[v.id] != v {
+			continue
+		}
+		if driver.MatchesValueDropType(v.viewProps(), valueType) {
+			if v.disabled {
+				return nil, driver.Point{}, driver.Point{}
+			}
+			if modal != 0 && !objc.Send[bool](v.native, sel("isDescendantOf:"), modal) {
+				return nil, driver.Point{}, driver.Point{}
+			}
+			localPt := v.windowPoint(loc)
+			return v, driver.Point{X: driver.Points(localPt.X), Y: driver.Points(localPt.Y)}, v.page(loc)
+		}
+		if v.kind == driver.KindModal {
+			return nil, driver.Point{}, driver.Point{}
+		}
+	}
+	return nil, driver.Point{}, driver.Point{}
+}
+
+// setValueDragTarget updates the hovered value-drop destination, reporting
+// leave, enter or move events.
+func (s *surface) setValueDragTarget(v *view, valueType string, local, page driver.Point) {
+	if s.valueDragTarget == v {
+		if v != nil {
+			s.valueDragLocal = local
+			s.valueDragPage = page
+			v.report(driver.Event{Kind: driver.EventValueDragMove, Text: valueType, Point: local, Page: page})
+		}
+		return
+	}
+	if old := s.valueDragTarget; old != nil {
+		old.report(driver.Event{Kind: driver.EventValueDragLeave, Text: s.activeDragValueType(), Point: s.valueDragLocal, Page: s.valueDragPage})
+	}
+	s.valueDragTarget = v
+	if v == nil {
+		s.valueDragLocal = driver.Point{}
+		s.valueDragPage = driver.Point{}
+		return
+	}
+	s.valueDragLocal = local
+	s.valueDragPage = page
+	v.report(driver.Event{Kind: driver.EventValueDragEnter, Text: valueType, Point: local, Page: page})
+}
+
+func valueDropOperation(mask uint) uint {
+	switch {
+	case mask&nsDragOperationMove != 0:
+		return nsDragOperationMove
+	case mask&nsDragOperationCopy != 0:
+		return nsDragOperationCopy
+	default:
+		return 0
+	}
 }
 
 // dropTarget returns the view a drag at info's location would drop on.
@@ -148,8 +235,8 @@ func dragAllowsCopy(info objc.ID) bool {
 	return info != 0 && objc.Send[uint](info, sel("draggingSourceOperationMask"))&dragCopy != 0
 }
 
-// draggingEntered reads whether the drag carries files once, so moves
-// only hit test.
+// draggingEntered reads whether the drag carries files or a DragValue once, so
+// moves only hit test.
 func draggingEntered(self objc.ID, cmd objc.SEL, info objc.ID) uint {
 	sv := views[self]
 	if sv == nil || sv.surface == nil {
@@ -157,6 +244,12 @@ func draggingEntered(self objc.ID, cmd objc.SEL, info objc.ID) uint {
 	}
 	s := sv.surface
 	s.dragFiles = len(droppedFiles(info)) > 0
+	s.dragValue = nil
+	if !s.dragFiles {
+		if val, ok := droppedValue(info); ok {
+			s.dragValue = &val
+		}
+	}
 	return draggingUpdated(self, cmd, info)
 }
 
@@ -167,16 +260,34 @@ func draggingUpdated(self objc.ID, _ objc.SEL, info objc.ID) uint {
 	}
 	s := sv.surface
 	defer s.measuring(false)()
-	if !s.dragFiles || !dragAllowsCopy(info) {
-		s.enter(nil)
-		return 0
+	if s.dragFiles {
+		if !dragAllowsCopy(info) {
+			s.enter(nil)
+			return 0
+		}
+		v := s.dropTarget(info)
+		s.enter(v)
+		if v == nil {
+			return 0
+		}
+		return dragCopy
 	}
-	v := s.dropTarget(info)
-	s.enter(v)
-	if v == nil {
-		return 0
+	if s.dragValue != nil {
+		op := valueDropOperation(objc.Send[uint](info, sel("draggingSourceOperationMask")))
+		if op == 0 {
+			s.setValueDragTarget(nil, "", driver.Point{}, driver.Point{})
+			return 0
+		}
+		v, local, page := s.valueDropTarget(info, s.dragValue.Type)
+		s.setValueDragTarget(v, s.dragValue.Type, local, page)
+		if v == nil {
+			return 0
+		}
+		return op
 	}
-	return dragCopy
+	s.enter(nil)
+	s.setValueDragTarget(nil, "", driver.Point{}, driver.Point{})
+	return 0
 }
 
 func draggingExited(self objc.ID, _ objc.SEL, _ objc.ID) {
@@ -188,6 +299,8 @@ func draggingExited(self objc.ID, _ objc.SEL, _ objc.ID) {
 	defer s.measuring(false)()
 	s.dragFiles = false
 	s.enter(nil)
+	s.setValueDragTarget(nil, "", driver.Point{}, driver.Point{})
+	s.dragValue = nil
 }
 
 func prepareForDrag(self objc.ID, _ objc.SEL, info objc.ID) bool {
@@ -197,7 +310,18 @@ func prepareForDrag(self objc.ID, _ objc.SEL, info objc.ID) bool {
 	}
 	s := sv.surface
 	defer s.measuring(false)()
-	return s.dragFiles && dragAllowsCopy(info) && s.dropTarget(info) != nil
+	if s.dragFiles {
+		return dragAllowsCopy(info) && s.dropTarget(info) != nil
+	}
+	if s.dragValue != nil {
+		op := valueDropOperation(objc.Send[uint](info, sel("draggingSourceOperationMask")))
+		if op == 0 {
+			return false
+		}
+		v, _, _ := s.valueDropTarget(info, s.dragValue.Type)
+		return v != nil
+	}
+	return false
 }
 
 func performDrag(self objc.ID, _ objc.SEL, info objc.ID) bool {
@@ -207,21 +331,69 @@ func performDrag(self objc.ID, _ objc.SEL, info objc.ID) bool {
 	}
 	s := sv.surface
 	defer s.measuring(false)()
-	s.dragFiles = false
-	if !dragAllowsCopy(info) {
+	if s.dragFiles {
+		s.dragFiles = false
+		if !dragAllowsCopy(info) {
+			s.enter(nil)
+			return false
+		}
+		v := s.dropTarget(info)
+		uris := droppedFiles(info)
+		if v == nil || len(uris) == 0 {
+			s.enter(nil)
+			return false
+		}
+		s.enter(v)
+		v.report(driver.Event{Kind: driver.EventFileDrop, URIs: uris})
 		s.enter(nil)
-		return false
+		return true
 	}
-	v := s.dropTarget(info)
-	uris := droppedFiles(info)
-	if v == nil || len(uris) == 0 {
-		s.enter(nil)
-		return false
+	if s.dragValue != nil {
+		op := valueDropOperation(objc.Send[uint](info, sel("draggingSourceOperationMask")))
+		val, ok := droppedValue(info)
+		if !ok {
+			val = *s.dragValue
+			ok = val.Type != ""
+		}
+		if op == 0 || !ok {
+			s.setValueDragTarget(nil, "", driver.Point{}, driver.Point{})
+			s.dragValue = nil
+			return false
+		}
+		v, local, page := s.valueDropTarget(info, val.Type)
+		if v == nil {
+			s.setValueDragTarget(nil, "", driver.Point{}, driver.Point{})
+			s.dragValue = nil
+			return false
+		}
+		if s.valueDragTarget != v {
+			s.setValueDragTarget(v, val.Type, local, page)
+		} else {
+			s.valueDragLocal = local
+			s.valueDragPage = page
+		}
+		v.report(driver.Event{Kind: driver.EventValueDrop, Text: val.Type, Data: val.Data, Point: local, Page: page})
+		s.setValueDragTarget(nil, "", driver.Point{}, driver.Point{})
+		s.dragValue = nil
+		return true
 	}
-	s.enter(v)
-	v.report(driver.Event{Kind: driver.EventFileDrop, URIs: uris})
-	s.enter(nil)
-	return true
+	return false
+}
+
+// droppedValue reads a framed DragValue from info's dragging pasteboard.
+func droppedValue(info objc.ID) (driver.DragValue, bool) {
+	if info == 0 {
+		return driver.DragValue{}, false
+	}
+	pb := info.Send(sel("draggingPasteboard"))
+	if pb == 0 {
+		return driver.DragValue{}, false
+	}
+	raw := apple.Bytes(pb.Send(sel("dataForType:"), apple.NSString(driver.DragValuePasteboardType)))
+	if len(raw) == 0 {
+		return driver.DragValue{}, false
+	}
+	return driver.DecodeDragValuePayload(raw)
 }
 
 // droppedFiles returns the file: URLs of the local files a drag carries.

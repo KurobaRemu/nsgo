@@ -29,6 +29,45 @@ type DesktopViewProps struct {
 	DragFilesMove bool
 	// OnDragFilesEnd receives what the destination did with the files once a drag DragFiles started ends, DragCancelled when nothing took them.
 	OnDragFilesEnd func(DragOperation)
+	// DragValue returns an application-defined payload a drag on the view carries across the app's desktop windows, using the platform's native drag-and-drop protocol. Returning a zero DragValue (empty Type), or setting the view Disabled, disables dragging. The drag starts once the press moves past the platform's drag threshold and takes the pointer from OnPan; mobile platforms and the web ignore it. When both DragFiles and DragValue are active on the same view, DragFiles takes precedence. Give the view a menu or keyboard path to the same action for users who cannot drag.
+	DragValue func() DragValue
+	// DragValueMove lets the destination move the value rather than copy it; otherwise the drag offers Copy.
+	DragValueMove bool
+	// OnDragValueEnd receives the operation the destination took once a drag DragValue started ends, or DragCancelled when the drag was cancelled or dropped where nothing accepted it.
+	OnDragValueEnd func(DragOperation)
+	// DropValueTypes lists the DragValue.Type names this view accepts when OnValueDrop is set. When empty, the view accepts any DragValue type.
+	DropValueTypes []string
+	// OnValueDragEnter, OnValueDragMove, OnValueDragLeave and OnValueDrop follow a DragValue dragged over and dropped on this view across desktop windows. The innermost enabled view under the pointer with OnValueDrop whose DropValueTypes matches the payload's Type takes the drop, bounded by the topmost modal.
+	OnValueDragEnter func(ValueDropEvent)
+	OnValueDragMove  func(ValueDropEvent)
+	OnValueDragLeave func(ValueDropEvent)
+	OnValueDrop      func(ValueDropEvent)
+}
+
+// DragValue is an application-defined payload dragged between views across
+// desktop windows (DesktopViewProps.DragValue). Type identifies the payload
+// kind (for example "myapp.tab" or "application/x-myapp-tab"); an empty Type
+// disables dragging. Data carries the payload bytes.
+type DragValue struct {
+	Type string
+	Data []byte
+}
+
+// ValueDropEvent describes a desktop value drag entering, moving over, leaving
+// or dropping on a view (DesktopViewProps.OnValueDragEnter, OnValueDragMove,
+// OnValueDragLeave, OnValueDrop).
+type ValueDropEvent struct {
+	// Type identifies the dragged payload (DragValue.Type).
+	Type string
+	// Data carries the payload bytes on OnValueDrop, and is nil on enter,
+	// move and leave.
+	Data []byte
+	// Position is the pointer position in the target view's local coordinates
+	// (its last known position on leave).
+	Position Point
+	// PagePosition is the pointer position in the root view (the surface, or
+	// its modal).
+	PagePosition Point
 }
 
 // DragOperation is what the destination of a drag of files out of the app did with them.

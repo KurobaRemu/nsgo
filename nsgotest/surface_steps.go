@@ -369,6 +369,30 @@ func (s *Surface) DragFilesOut(selector string, op core.DragOperation) []string 
 	return s.open().DragFilesOut(selector, op)
 }
 
+// StartValueDrag delegates to App.StartValueDrag in this surface.
+func (s *Surface) StartValueDrag(selector string) *ValueDrag {
+	s.app.t.Helper()
+	return s.open().StartValueDrag(selector)
+}
+
+// DragValueTo delegates to App.DragValueTo in this surface.
+func (s *Surface) DragValueTo(fromSelector string, target *Surface, toSelector string) core.DragOperation {
+	s.app.t.Helper()
+	return s.open().DragValueTo(fromSelector, target, toSelector)
+}
+
+// DropValue delegates to App.DropValue in this surface.
+func (s *Surface) DropValue(selector string, value core.DragValue) {
+	s.app.t.Helper()
+	s.open().DropValue(selector, value)
+}
+
+// DragValueOut delegates to App.DragValueOut in this surface.
+func (s *Surface) DragValueOut(selector string, op core.DragOperation) core.DragValue {
+	s.app.t.Helper()
+	return s.open().DragValueOut(selector, op)
+}
+
 // AccessibilityAction delegates to App.AccessibilityAction in this surface.
 func (s *Surface) AccessibilityAction(selector, name string) {
 	s.app.t.Helper()

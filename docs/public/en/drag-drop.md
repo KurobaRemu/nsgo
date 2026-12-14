@@ -64,3 +64,44 @@ core.View{
 - Phones and the web ignore it.
 
 Test it with `app.DragFilesOut("id:recording", core.DragCopied)`.
+
+## Values across windows
+
+On desktop platforms that support native cross-window drags (Linux over X11/Wayland and macOS), `Desktop.DragValue` and `Desktop.OnValueDrop` transfer an application-defined type and byte slice between views in different windows:
+
+```go
+// Source view in window 1
+core.View{
+	TestID: "tab-1",
+	Desktop: core.DesktopViewProps{
+		DragValue: func() core.DragValue {
+			return core.DragValue{Type: "myapp.tab", Data: []byte(tab.ID)}
+		},
+		DragValueMove: true,
+		OnDragValueEnd: func(op core.DragOperation) {
+			if op == core.DragCancelled {
+				tearOffWindow(tab)
+			}
+		},
+	},
+	Children: []core.Node{core.Text{Content: tab.Title}},
+}
+
+// Target view in window 2
+core.View{
+	TestID: "tabbar",
+	Desktop: core.DesktopViewProps{
+		DropValueTypes:   []string{"myapp.tab"},
+		OnValueDragEnter: func(e core.ValueDropEvent) { showSlot(e.Position) },
+		OnValueDragMove:  func(e core.ValueDropEvent) { showSlot(e.Position) },
+		OnValueDragLeave: func(core.ValueDropEvent) { clearSlot() },
+		OnValueDrop:      func(e core.ValueDropEvent) { moveTabHere(string(e.Data), e.Position) },
+	},
+}
+```
+
+- Return a zero `core.DragValue{}` (empty `Type`) or set `Disabled` to turn dragging off.
+- `DropValueTypes` filters which types a target accepts; leave it empty to accept any type.
+- `OnValueDragEnter`, `OnValueDragMove` and `OnValueDragLeave` report `Type`, `Position` and `PagePosition`; `OnValueDrop` also carries `Data`.
+- `OnDragValueEnd` reports `core.DragMoved` (when `DragValueMove` is set), `core.DragCopied`, or `core.DragCancelled` when cancelled or dropped where nothing accepted it.
+- Test cross-window drags headlessly with `app.StartValueDrag("id:tab-1")` (`MoveTo`, `MoveToPoint`, `Leave`, `DropOn`, `DropAt`, `Cancel`), `app.DragValueTo("id:tab-1", win2, "id:tabbar")`, `app.DropValue` or `app.DragValueOut`.

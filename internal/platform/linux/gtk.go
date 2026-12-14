@@ -742,6 +742,7 @@ func bind() {
 	bindDecor()
 	bindCaptionIcons()
 	bindFileDrop()
+	bindValueDrop()
 	bindFileDrag()
 	bindPaste()
 	bindSystem()

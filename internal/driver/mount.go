@@ -1429,6 +1429,12 @@ type ViewProps struct {
 	// DragFiles are the absolute paths of the local files a drag on the view carries out of the app, on the desktops (core.DesktopViewProps.DragFiles), nil for none; the view's events then hold EventDragFilesEnd. The list is shared and never changed, as Actions is; read it with DragFileList. DragFilesMove lets the destination move them rather than copy them.
 	DragFiles     *[]string
 	DragFilesMove bool
+	// DragValue is the application-defined payload a drag on the view carries across desktop windows (core.DesktopViewProps.DragValue), nil for none. Both the struct and its Data slice are immutable snapshots. DragValueMove lets the destination move the value rather than copy it.
+	DragValue     *DragValue
+	DragValueMove bool
+	// AcceptsValueDrop reports whether the view accepts desktop value drops (core.DesktopViewProps.OnValueDrop != nil). DropValueTypes, when non-nil and non-empty, restricts accepted DragValue.Type names; read it with DropValueTypeList.
+	AcceptsValueDrop bool
+	DropValueTypes   *[]string
 }
 
 // AccessibilityPosition is where a view is among others for assistive

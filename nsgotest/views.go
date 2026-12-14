@@ -119,6 +119,11 @@ const (
 	EventFileDragLeave         = driver.EventFileDragLeave
 	EventFileDrop              = driver.EventFileDrop
 	EventDragFilesEnd          = driver.EventDragFilesEnd
+	EventValueDragEnter        = driver.EventValueDragEnter
+	EventValueDragMove         = driver.EventValueDragMove
+	EventValueDragLeave        = driver.EventValueDragLeave
+	EventValueDrop             = driver.EventValueDrop
+	EventDragValueEnd          = driver.EventDragValueEnd
 	EventNative                = driver.EventNative
 	EventNativeSize            = driver.EventNativeSize
 	EventAnimation             = driver.EventAnimation

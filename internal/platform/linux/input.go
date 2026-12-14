@@ -937,18 +937,18 @@ func panPointerKind(touch bool, device uintptr) driver.PointerKind {
 	return driver.PointerMouse
 }
 
-// panDown starts following a drag at p if a view there follows pans, or notes the view a drag there would drag files out of.
+// panDown starts following a drag at p if a view there follows pans, or notes the view a drag there would drag files or an application value out of.
 func (w *window) panDown(p driver.Point, pointer driver.PointerKind) {
 	w.panning, w.dragOut.from = nil, nil
 	root := w.view(w.root)
 	if root == nil {
 		return
 	}
-	v := hit(root, p, func(v *view) bool { return v.events.Has(driver.EventPan) || v.dragsFiles() })
+	v := hit(root, p, func(v *view) bool { return v.events.Has(driver.EventPan) || v.dragsFiles() || v.dragsValue() })
 	if v == nil {
 		return
 	}
-	if v.dragsFiles() {
+	if v.dragsFiles() || v.dragsValue() {
 		w.dragOut.from = v // the surface's drag source takes it past GTK's drag threshold
 		return
 	}

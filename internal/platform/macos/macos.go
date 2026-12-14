@@ -148,6 +148,9 @@ type view struct {
 	// up is the view the batches inserted v in, nil while v is out of
 	// the tree.
 	up *view
+	// draggingValue is set while an NSDraggingSession started by dragValueOut
+	// is active on this view, distinguishing it from DragFiles sessions.
+	draggingValue bool
 
 	image   imageView
 	drawMu  sync.Mutex      // guards drawing between main thread and async CALayer draws
@@ -433,10 +436,14 @@ type surface struct {
 	transitions      map[*view]bool
 	ghosts           []*apple.LayoutGhost
 	components       driver.NativeComponents
-	unknown          map[string]bool // component names warned about
-	dragTarget       *view           // the view files are dragged over
-	dragFiles        bool            // whether the drag carries files
-	applying         bool            // whether batches are applying
+	unknown          map[string]bool   // component names warned about
+	dragTarget       *view             // the view files are dragged over
+	dragFiles        bool              // whether the drag carries files
+	valueDragTarget  *view             // the view a DragValue is dragged over
+	dragValue        *driver.DragValue // decoded payload of the active value drag
+	valueDragLocal   driver.Point      // last view-local point reported to valueDragTarget
+	valueDragPage    driver.Point      // last root/modal page point reported to valueDragTarget
+	applying         bool              // whether batches are applying
 	// reapply says a nested run loop delivered Mount's wakeup while
 	// batches applied: what it queued waits for the applying call.
 	reapply bool
@@ -3323,6 +3330,9 @@ func (s *surface) apply(b *driver.MountBatch) {
 			if v.disabled && s.dragTarget == v {
 				s.enter(nil)
 			}
+			if s.valueDragTarget == v && !driver.AcceptsValueDrop(v.viewProps(), s.activeDragValueType()) {
+				s.setValueDragTarget(nil, "", driver.Point{}, driver.Point{})
+			}
 			s.repick = true
 			if v.selColor != p.SelectionColor {
 				v.selColor = p.SelectionColor
@@ -3581,6 +3591,9 @@ func (s *surface) delete(v *view, kept bool) {
 	}
 	if s.dragTarget == v {
 		s.dragTarget = nil
+	}
+	if s.valueDragTarget == v {
+		s.valueDragTarget = nil
 	}
 	if v.component != nil {
 		if nh := natives.Load(); nh != nil {

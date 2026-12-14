@@ -353,6 +353,7 @@ type window struct {
 
 	components driver.NativeComponents
 	drop       fileDrop
+	valueDrop  valueDrop
 	dragOut    fileDragOut
 
 	// surfaceCursor is the cursor last set on the surface, once surfaceCursorSet: the style's over the view the hit test finds.
@@ -2073,6 +2074,7 @@ func (w *window) apply(b *driver.MountBatch) {
 				oldDrag := v.props.WindowDrag
 				oldSel := v.props.Selectable
 				oldArea := v.props.SelectionArea
+				oldAcceptsValue := v.props.AcceptsValueDrop
 				if v.props.LabelledBy != it.ViewProps.LabelledBy {
 					labels = append(labels, v)
 				}
@@ -2080,6 +2082,7 @@ func (w *window) apply(b *driver.MountBatch) {
 				if v.props.Disabled && w.drop.over == v {
 					w.setDropOver(nil)
 				}
+				w.setValueDropProps(v, oldAcceptsValue)
 				w.accessChanged(v)
 				if v.focusStopSelf() != oldStop {
 					focusSingles = append(focusSingles, v)
@@ -2229,6 +2232,7 @@ func (w *window) apply(b *driver.MountBatch) {
 	// Bindings change with the batch, and its views exist now.
 	w.showAnimated()
 	w.updateDropTarget()
+	w.updateValueDropTarget()
 	for _, v := range rescroll {
 		// Late commits retain the refresh room even after its animation ends.
 		if !v.deleted {

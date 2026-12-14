@@ -363,6 +363,23 @@ const (
 	// or ScreenSearchScope (Count is the selected scope index). It has no
 	// EventMask bit.
 	EventScreenSearch
+	// EventValueDragEnter, EventValueDragMove and EventValueDragLeave follow a
+	// desktop DragValue moving over view ID: Text is the payload's Type, Point
+	// is in the view's local coordinates and Page is in its root view's. They
+	// have no EventMask bits; ViewProps.AcceptsValueDrop enables value drops.
+	EventValueDragEnter
+	EventValueDragMove
+	EventValueDragLeave
+	// EventValueDrop delivers a desktop DragValue dropped on view ID: Text is
+	// the payload's Type, Data is the copied []byte payload, Point is in the
+	// view's local coordinates and Page is in its root view's. It has no
+	// EventMask bit.
+	EventValueDrop
+	// EventDragValueEnd reports that a desktop value drag started from view ID
+	// (ViewProps.DragValue) ended: Index is the DragOperation the destination
+	// took, or DragOperationNone when cancelled or dropped where nothing
+	// accepted it. It has no EventMask bit.
+	EventDragValueEnd
 )
 
 // EventScreenSearch Index values.
@@ -544,7 +561,7 @@ type Event struct {
 // mouse moves and a gesture's moves, never its first or last report.
 func (e Event) Mergeable() bool {
 	switch e.Kind {
-	case EventScroll, EventVirtualScroll, EventProgress, EventMouseMove, EventCaretMove:
+	case EventScroll, EventVirtualScroll, EventProgress, EventMouseMove, EventCaretMove, EventValueDragMove:
 		return true
 	case EventPan, EventPinch, EventRotation, EventTouch:
 		return e.Phase == GestureChanged

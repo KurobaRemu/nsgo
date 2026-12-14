@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"hash/maphash"
@@ -584,6 +585,9 @@ type handlers struct {
 	fileEnter, fileLeave                 func()
 	fileDrop                             func([]string)
 	dragFilesEnd                         func(DragOperation)
+	dragValueEnd                         func(DragOperation)
+	valueEnter, valueMove, valueLeave    func(ValueDropEvent)
+	valueDrop                            func(ValueDropEvent)
 	action                               func(string)
 	canvasAction                         func(CanvasActionEvent)
 	transitionEnd                        func()
@@ -608,6 +612,7 @@ func (h *handlers) empty() bool {
 		h.pan == nil && h.pinch == nil && h.rotation == nil &&
 		h.wheel == nil &&
 		h.fileEnter == nil && h.fileLeave == nil && h.fileDrop == nil && h.dragFilesEnd == nil &&
+		h.dragValueEnd == nil && h.valueEnter == nil && h.valueMove == nil && h.valueLeave == nil && h.valueDrop == nil &&
 		h.action == nil && h.canvasAction == nil && h.transitionEnd == nil
 }
 
@@ -2463,6 +2468,9 @@ func (t *Tree) mountView(cx *Scope, parent *node, v View) {
 	if files := v.Desktop.DragFiles; files != nil {
 		cx.renderEffect(func() { t.setDragFiles(n, files()) })
 	}
+	if val := v.Desktop.DragValue; val != nil {
+		cx.renderEffect(func() { t.setDragValue(n, val()) })
+	}
 	if v.Follow != nil {
 		t.bindFollow(cx, n, v)
 	}
@@ -2573,6 +2581,7 @@ func (t *Tree) setViewParts(n *node, v View) {
 		layout: v.OnLayout, contextMenu: v.OnContextMenu, touch: v.OnTouch, touchCapture: v.OnTouchCapture,
 		pan: v.OnPan, pinch: v.OnPinch, rotation: v.OnRotation, wheel: v.OnWheel,
 		fileEnter: v.OnFileDragEnter, fileLeave: v.OnFileDragLeave, fileDrop: v.OnFileDrop, dragFilesEnd: v.Desktop.OnDragFilesEnd,
+		dragValueEnd: v.Desktop.OnDragValueEnd, valueEnter: v.Desktop.OnValueDragEnter, valueMove: v.Desktop.OnValueDragMove, valueLeave: v.Desktop.OnValueDragLeave, valueDrop: v.Desktop.OnValueDrop,
 		focus: v.OnFocus, blur: v.OnBlur, keyDown: v.OnKeyDown, keyUp: v.OnKeyUp, transitionEnd: v.OnTransitionEnd,
 		action: v.OnAccessibilityAction})
 	if v.Responder != nil || n.nodeExtra != &zeroExtra {
@@ -2584,10 +2593,16 @@ func (t *Tree) setViewParts(n *node, v View) {
 	if v.MatchID != "" || n.nodeExtra != &zeroExtra {
 		n.ownExtra().match = v.MatchID
 	}
+	var dropValueTypes *[]string
+	if v.Desktop.OnValueDrop != nil && len(v.Desktop.DropValueTypes) > 0 {
+		types := slices.Clone(v.Desktop.DropValueTypes)
+		dropValueTypes = &types
+	}
 	n.setProps(driver.ViewProps{Role: v.Role, Label: v.Label, Hint: v.Hint, Description: v.AccessibilityDescription,
 		LiveRegion: liveRegion(v.Role, v.LiveRegion), TestID: v.TestID, MultiSelectable: v.MultiSelectable, WindowDrag: v.Desktop.WindowDrag, SelectionArea: v.Selectable, PointerEvents: v.PointerEvents, HitSlop: v.HitSlop,
 		DelayLongPress: v.DelayLongPress, NoFocus: v.NoFocus, Ripple: v.Android.Ripple,
-		PanActivation: v.PanActivation, PanScrollHandoff: v.PanScrollHandoff, DragFilesMove: v.Desktop.DragFilesMove})
+		PanActivation: v.PanActivation, PanScrollHandoff: v.PanScrollHandoff, DragFilesMove: v.Desktop.DragFilesMove,
+		DragValueMove: v.Desktop.DragValueMove, AcceptsValueDrop: v.Desktop.OnValueDrop != nil, DropValueTypes: dropValueTypes})
 	if v.IOS.BackdropMaterial != 0 || v.Android.Elevation != 0 || n.nodeExtra != &zeroExtra {
 		ex := n.ownExtra()
 		ex.material, ex.elevation = v.IOS.BackdropMaterial, v.Android.Elevation
@@ -3598,6 +3613,39 @@ func (t *Tree) Dispatch(ev driver.Event) {
 	case driver.EventDragFilesEnd:
 		if h.dragFilesEnd != nil {
 			end := h.dragFilesEnd
+			t.within(n.owner, func() { end(DragOperation(ev.Index)) })
+		}
+	case driver.EventValueDragEnter:
+		if h.valueEnter != nil && !n.labelProps().Disabled {
+			t.within(n.owner, func() {
+				h.valueEnter(ValueDropEvent{Type: ev.Text, Position: ev.Point, PagePosition: ev.Page})
+			})
+		}
+	case driver.EventValueDragMove:
+		if h.valueMove != nil && !n.labelProps().Disabled {
+			t.within(n.owner, func() {
+				h.valueMove(ValueDropEvent{Type: ev.Text, Position: ev.Point, PagePosition: ev.Page})
+			})
+		}
+	case driver.EventValueDragLeave:
+		if h.valueLeave != nil {
+			t.within(n.owner, func() {
+				h.valueLeave(ValueDropEvent{Type: ev.Text, Position: ev.Point, PagePosition: ev.Page})
+			})
+		}
+	case driver.EventValueDrop:
+		if h.valueDrop != nil && !n.labelProps().Disabled {
+			var data []byte
+			if b, ok := ev.Data.([]byte); ok {
+				data = bytes.Clone(b)
+			}
+			t.within(n.owner, func() {
+				h.valueDrop(ValueDropEvent{Type: ev.Text, Data: data, Position: ev.Point, PagePosition: ev.Page})
+			})
+		}
+	case driver.EventDragValueEnd:
+		if h.dragValueEnd != nil {
+			end := h.dragValueEnd
 			t.within(n.owner, func() { end(DragOperation(ev.Index)) })
 		}
 	case driver.EventLoadStart:

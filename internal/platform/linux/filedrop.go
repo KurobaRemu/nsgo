@@ -52,6 +52,7 @@ func (w *window) forgetDestination(v *view) {
 		w.drop.views--
 	}
 	v.events = 0
+	w.forgetValueDestination(v)
 }
 
 // updateDropTarget installs the drop target while a view takes files and
