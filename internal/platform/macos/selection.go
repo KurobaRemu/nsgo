@@ -258,6 +258,7 @@ func (s *surface) areaAt(event objc.ID) (area, press *view) {
 	}
 	at := eventLocation(event)
 	hit := s.hitTestAt(at, true)
+	var text *view
 	taken := false
 	for n := hit; n != 0 && n != s.native; n = n.Send(selSuperview) {
 		v := views[n]
@@ -271,13 +272,18 @@ func (s *surface) areaAt(event objc.ID) (area, press *view) {
 		switch {
 		case v.isEditor(n) || v.kind == driver.KindInput || v.kind == driver.KindWeb:
 			taken = true
+			text = nil
 		case area == nil && (v.events.Has(driver.EventPan) || v.dragsFiles() || v.dragsValue()):
 			taken = true
+			text = nil
 		case v.area && (area != nil || !taken):
 			area = v
-		case v.kind == driver.KindText && v.selectable == driver.SelectableOn && !taken:
-			area = v
+		case v.kind == driver.KindText && v.selectable == driver.SelectableOn && !taken && area == nil && text == nil:
+			text = v
 		}
+	}
+	if area == nil {
+		area = text
 	}
 	return area, press
 }

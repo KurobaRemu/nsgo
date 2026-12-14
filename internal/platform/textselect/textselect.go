@@ -136,22 +136,31 @@ const (
 // around the view hit, or the selectable text hit, unless a view inside
 // keeps the press. ok is false when none takes it.
 func AreaAt[V any](under []V, taker func(V) Taker) (area V, ok bool) {
+	var text V
+	hasText := false
 	taken := false
 	for _, v := range under {
 		switch taker(v) {
 		case Keeps:
 			if !ok {
 				taken = true
+				hasText = false
 			}
 		case Area:
 			if ok || !taken {
 				area, ok = v, true
 			}
 		case SelectableText:
-			if !taken && !ok {
-				area, ok = v, true
+			if !taken && !ok && !hasText {
+				text, hasText = v, true
 			}
 		}
 	}
-	return area, ok
+	if ok {
+		return area, true
+	}
+	if hasText {
+		return text, true
+	}
+	return area, false
 }

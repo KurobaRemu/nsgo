@@ -129,4 +129,12 @@ func TestDragValueBlocksWindowDragAndSelection(t *testing.T) {
 	if label.selects() {
 		t.Fatal("selectable text inside DragValue view should not select")
 	}
+
+	tab.props.Disabled = true
+	if area := w.areaAt(at); area != root {
+		t.Fatalf("areaAt with disabled DragValue = %v, want root", area)
+	}
+	if !label.selects() {
+		t.Fatal("disabled DragValue ancestor should not block text selection")
+	}
 }

@@ -64,3 +64,64 @@ func TestTellReportsRepeatedTextElsewhere(t *testing.T) {
 		t.Fatal("reported again with nothing changed")
 	}
 }
+
+func TestAreaAtRespectsKeepsAroundSelectableText(t *testing.T) {
+	type node struct {
+		name  string
+		taker Taker
+	}
+	cases := []struct {
+		name  string
+		under []node // innermost first
+		want  string
+		ok    bool
+	}{
+		{
+			name:  "standalone selectable text",
+			under: []node{{"label", SelectableText}, {"root", Passes}},
+			want:  "label",
+			ok:    true,
+		},
+		{
+			name:  "selectable text inside selection area expands to area",
+			under: []node{{"label", SelectableText}, {"root", Area}},
+			want:  "root",
+			ok:    true,
+		},
+		{
+			name:  "keeps ancestor blocks selectable text and enclosing area",
+			under: []node{{"label", SelectableText}, {"tab", Keeps}, {"root", Area}},
+			ok:    false,
+		},
+		{
+			name:  "keeps ancestor blocks standalone selectable text",
+			under: []node{{"label", SelectableText}, {"tab", Keeps}},
+			ok:    false,
+		},
+		{
+			name:  "keeps child inside selectable text blocks selection",
+			under: []node{{"btn", Keeps}, {"label", SelectableText}},
+			ok:    false,
+		},
+		{
+			name:  "explicit area inside keeps ancestor still selects",
+			under: []node{{"label", SelectableText}, {"inner", Area}, {"outer", Keeps}},
+			want:  "inner",
+			ok:    true,
+		},
+		{
+			name:  "nested areas select outermost area",
+			under: []node{{"label", Passes}, {"inner", Area}, {"outer", Area}},
+			want:  "outer",
+			ok:    true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := AreaAt(tc.under, func(n node) Taker { return n.taker })
+			if ok != tc.ok || got.name != tc.want {
+				t.Fatalf("AreaAt = (%q, %v), want (%q, %v)", got.name, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
