@@ -867,10 +867,15 @@ func SplitListItem(itemType *NodeType, itemAttrs Attrs) Command {
 			nextType = grandParent.contentMatchAt(0).defaultType()
 		}
 		tr := s.Tr().Delete(from.Pos, to.Pos)
+		atStart := from.ParentOffset == 0 && from.Index(-1) == 0
+		applyAttrs := itemAttrs != nil && !atStart
 		var types []NodeTypeAttrs
-		if nextType != nil {
-			types = []NodeTypeAttrs{{}, {Type: nextType}}
-			if itemAttrs != nil {
+		if nextType != nil || applyAttrs {
+			types = []NodeTypeAttrs{{}, {}}
+			if nextType != nil {
+				types[1] = NodeTypeAttrs{Type: nextType}
+			}
+			if applyAttrs {
 				types[0] = NodeTypeAttrs{itemType, itemAttrs}
 			}
 		}
@@ -878,7 +883,11 @@ func SplitListItem(itemType *NodeType, itemAttrs Attrs) Command {
 			return false
 		}
 		if dispatch != nil {
-			dispatch(tr.Split(from.Pos, 2, types).ScrollIntoView())
+			tr.Split(from.Pos, 2, types)
+			if itemAttrs != nil && atStart {
+				tr.SetNodeMarkup(from.Before(-1), itemType, itemAttrs, nil)
+			}
+			dispatch(tr.ScrollIntoView())
 		}
 		return true
 	}
