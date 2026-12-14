@@ -165,3 +165,29 @@ func TestSplitListItemTaskAttrsUsesNextType(t *testing.T) {
 	))
 	wantCollapsedSelection(t, st, 20)
 }
+
+func TestSplitListItemAtDepthTwo(t *testing.T) {
+	s, err := NewSchema(SchemaSpec{
+		Nodes: []NodeSpec{
+			{Name: "doc", Content: "listItem+"},
+			{Name: "listItem", Content: "paragraph block*", Defining: true},
+			{Name: "paragraph", Content: "inline*", Group: "block"},
+			{Name: "text", Group: "inline"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := s.Node("doc", nil, s.Node("listItem", nil, p(s)))
+	st := stateAt(t, doc, 2, 2)
+	cmd := SplitListItem(s.Nodes["listItem"], nil)
+	if cmd(st, nil) {
+		t.Fatal("dry run split an empty top-level item")
+	}
+	if cmd(st, func(*Transaction) {
+		t.Fatal("unexpected transaction")
+	}) {
+		t.Fatal("applied run split an empty top-level item")
+	}
+	wantDoc(t, st, doc)
+}

@@ -822,7 +822,7 @@ func SplitListItem(itemType *NodeType, itemAttrs Attrs) Command {
 			return false
 		}
 		if from.Parent().Content.Size == 0 && from.Node(-1).ChildCount() == from.IndexAfter(-1) {
-			if from.Depth == 3 || from.Node(-3).Type != itemType || from.Index(-2) != from.Node(-2).ChildCount()-1 {
+			if from.Depth <= 3 || from.Node(-3).Type != itemType || from.Index(-2) != from.Node(-2).ChildCount()-1 {
 				return false
 			}
 			if dispatch != nil {
