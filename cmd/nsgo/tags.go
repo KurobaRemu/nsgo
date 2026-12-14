@@ -5,8 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // goTags merges GOFLAGS, project tags (including release_tags for the release variant), and the tool's tags.
@@ -35,8 +39,11 @@ func tagsArgs(tags []string) []string {
 }
 
 type goEnvCacheKey struct {
-	goenv, goenvData, home, xdgConfig, goflags, goexperiment string
-	gotmpdir, goos, goarch, goroot                           string
+	goenv, goenvFile, goenvData    string
+	goenvExists                    bool
+	home, xdgConfig, appData       string
+	goflags, goexperiment          string
+	gotmpdir, goos, goarch, goroot string
 }
 
 type goEnvCacheVal struct {
@@ -48,17 +55,124 @@ type goEnvCacheVal struct {
 	goroot       string
 }
 
-var goEnvCache sync.Map // goEnvCacheKey -> goEnvCacheVal
+var (
+	goEnvCache       sync.Map     // goEnvCacheKey -> goEnvCacheVal
+	goEnvCacheMisses atomic.Int64 // number of go env invocations (observed by tests)
+)
 
 func lastEnvValue(env []string, key string) string {
-	prefix := key + "="
+	return lastEnvValueForOS(runtime.GOOS, env, key)
+}
+
+func lastEnvValueForOS(goos string, env []string, key string) string {
 	val := ""
 	for _, entry := range env {
-		if v, ok := strings.CutPrefix(entry, prefix); ok {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if goos == "windows" {
+			if strings.EqualFold(k, key) {
+				val = v
+			}
+		} else if k == key {
 			val = v
 		}
 	}
 	return val
+}
+
+func isAbsPathForOS(goos, p string) bool {
+	if goos == runtime.GOOS {
+		return filepath.IsAbs(p)
+	}
+	if goos == "windows" {
+		return (len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/')) ||
+			strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//")
+	}
+	return strings.HasPrefix(p, "/")
+}
+
+func joinPathForOS(goos string, elem ...string) string {
+	if goos == runtime.GOOS {
+		return filepath.Join(elem...)
+	}
+	if goos == "windows" {
+		parts := make([]string, 0, len(elem))
+		for i, e := range elem {
+			if e == "" {
+				continue
+			}
+			if i > 0 {
+				e = strings.TrimLeft(e, `\/`)
+			}
+			e = strings.TrimRight(e, `\/`)
+			if e != "" {
+				parts = append(parts, e)
+			}
+		}
+		return strings.Join(parts, `\`)
+	}
+	return path.Join(elem...)
+}
+
+// defaultGoEnvFile returns Go's default environment settings file path for goos
+// under env, matching cmd/go's EnvFile and os.UserConfigDir rules, or "" when
+// no user config directory is defined.
+func defaultGoEnvFile(goos string, env []string) string {
+	var dir string
+	switch goos {
+	case "windows":
+		dir = lastEnvValueForOS(goos, env, "AppData")
+		if dir == "" {
+			return ""
+		}
+	case "darwin", "ios":
+		home := lastEnvValueForOS(goos, env, "HOME")
+		if home == "" {
+			return ""
+		}
+		dir = home + "/Library/Application Support"
+	case "plan9":
+		home := lastEnvValueForOS(goos, env, "home")
+		if home == "" {
+			return ""
+		}
+		dir = home + "/lib"
+	default: // Unix
+		if xdg := lastEnvValueForOS(goos, env, "XDG_CONFIG_HOME"); xdg != "" {
+			if !strings.HasPrefix(xdg, "/") {
+				return ""
+			}
+			dir = xdg
+		} else {
+			home := lastEnvValueForOS(goos, env, "HOME")
+			if home == "" {
+				return ""
+			}
+			dir = home + "/.config"
+		}
+	}
+	return joinPathForOS(goos, dir, "go", "env")
+}
+
+// effectiveGoEnvFile returns the user Go settings file path read by the go
+// command on goos in dir under env, or "" when GOENV=off or no settings file
+// path is defined.
+func effectiveGoEnvFile(goos, dir string, env []string) string {
+	var p string
+	if goenv := lastEnvValueForOS(goos, env, "GOENV"); goenv != "" {
+		if goenv == "off" {
+			return ""
+		}
+		p = goenv
+	} else {
+		p = defaultGoEnvFile(goos, env)
+	}
+	if p != "" && dir != "" && !isAbsPathForOS(goos, p) {
+		return joinPathForOS(goos, dir, p)
+	}
+	return p
 }
 
 // cachedGoEnv queries GOFLAGS, GOEXPERIMENT, GOTMPDIR, GOOS, GOARCH and GOROOT
@@ -67,17 +181,23 @@ func lastEnvValue(env []string, key string) string {
 func cachedGoEnv(ctx context.Context, dir string, env []string) (goEnvCacheVal, error) {
 	fullEnv := append(os.Environ(), env...)
 	goenvPath := lastEnvValue(fullEnv, "GOENV")
+	goenvFile := effectiveGoEnvFile(runtime.GOOS, dir, fullEnv)
+	goenvExists := false
 	goenvData := ""
-	if goenvPath != "" && goenvPath != "off" {
-		if raw, err := os.ReadFile(goenvPath); err == nil {
+	if goenvFile != "" {
+		if raw, err := os.ReadFile(goenvFile); err == nil {
+			goenvExists = true
 			goenvData = string(raw)
 		}
 	}
 	key := goEnvCacheKey{
 		goenv:        goenvPath,
+		goenvFile:    goenvFile,
+		goenvExists:  goenvExists,
 		goenvData:    goenvData,
 		home:         lastEnvValue(fullEnv, "HOME"),
 		xdgConfig:    lastEnvValue(fullEnv, "XDG_CONFIG_HOME"),
+		appData:      lastEnvValue(fullEnv, "AppData"),
 		goflags:      lastEnvValue(fullEnv, "GOFLAGS"),
 		goexperiment: lastEnvValue(fullEnv, "GOEXPERIMENT"),
 		gotmpdir:     lastEnvValue(fullEnv, "GOTMPDIR"),
@@ -88,6 +208,7 @@ func cachedGoEnv(ctx context.Context, dir string, env []string) (goEnvCacheVal, 
 	if v, ok := goEnvCache.Load(key); ok {
 		return v.(goEnvCacheVal), nil
 	}
+	goEnvCacheMisses.Add(1)
 	out, err := execute(ctx, processCommand{
 		name: "go", args: []string{"env", "-json", "GOFLAGS", "GOEXPERIMENT", "GOTMPDIR", "GOOS", "GOARCH", "GOROOT"}, dir: dir, env: fullEnv,
 	})

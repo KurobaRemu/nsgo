@@ -304,3 +304,332 @@ func TestReleaseTagsVetBothVariants(t *testing.T) {
 		t.Fatalf("default variant: %v", err)
 	}
 }
+
+func TestEffectiveGoEnvFileCrossOS(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		goos string
+		dir  string
+		env  []string
+		want string
+	}{
+		{
+			name: "darwin default",
+			goos: "darwin",
+			env:  []string{"HOME=/Users/ada", "XDG_CONFIG_HOME=/ignored"},
+			want: "/Users/ada/Library/Application Support/go/env",
+		},
+		{
+			name: "darwin missing home",
+			goos: "darwin",
+			env:  []string{"XDG_CONFIG_HOME=/ignored"},
+			want: "",
+		},
+		{
+			name: "ios default",
+			goos: "ios",
+			env:  []string{"HOME=/var/mobile"},
+			want: "/var/mobile/Library/Application Support/go/env",
+		},
+		{
+			name: "linux xdg config home",
+			goos: "linux",
+			env:  []string{"HOME=/home/ada", "XDG_CONFIG_HOME=/tmp/xdg"},
+			want: "/tmp/xdg/go/env",
+		},
+		{
+			name: "linux relative xdg config home does not fall back to home",
+			goos: "linux",
+			env:  []string{"HOME=/home/ada", "XDG_CONFIG_HOME=relative/xdg"},
+			want: "",
+		},
+		{
+			name: "linux fallback to home",
+			goos: "linux",
+			env:  []string{"HOME=/home/ada", "XDG_CONFIG_HOME="},
+			want: "/home/ada/.config/go/env",
+		},
+		{
+			name: "linux missing both",
+			goos: "linux",
+			env:  nil,
+			want: "",
+		},
+		{
+			name: "windows appdata",
+			goos: "windows",
+			env:  []string{`AppData=C:\Users\ada\AppData\Roaming`},
+			want: `C:\Users\ada\AppData\Roaming\go\env`,
+		},
+		{
+			name: "windows case insensitive appdata override",
+			goos: "windows",
+			env:  []string{`APPDATA=C:\old`, `AppData=C:\Users\ada\AppData\Roaming\`},
+			want: `C:\Users\ada\AppData\Roaming\go\env`,
+		},
+		{
+			name: "windows missing appdata",
+			goos: "windows",
+			env:  []string{`HOME=C:\Users\ada`},
+			want: "",
+		},
+		{
+			name: "plan9 default",
+			goos: "plan9",
+			env:  []string{"home=/usr/glenda"},
+			want: "/usr/glenda/lib/go/env",
+		},
+		{
+			name: "explicit goenv overrides default",
+			goos: "linux",
+			env:  []string{"HOME=/home/ada", "GOENV=/custom/go.env"},
+			want: "/custom/go.env",
+		},
+		{
+			name: "explicit relative goenv resolves against dir",
+			goos: "linux",
+			dir:  "/work/app",
+			env:  []string{"GOENV=local.env"},
+			want: "/work/app/local.env",
+		},
+		{
+			name: "windows relative goenv resolves against dir",
+			goos: "windows",
+			dir:  `C:\work\app`,
+			env:  []string{`goenv=local.env`},
+			want: `C:\work\app\local.env`,
+		},
+		{
+			name: "goenv off disables settings file",
+			goos: "darwin",
+			env:  []string{"HOME=/Users/ada", "GOENV=off"},
+			want: "",
+		},
+		{
+			name: "later empty goenv restores default",
+			goos: "darwin",
+			env:  []string{"HOME=/Users/ada", "GOENV=off", "GOENV="},
+			want: "/Users/ada/Library/Application Support/go/env",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := effectiveGoEnvFile(tc.goos, tc.dir, tc.env); got != tc.want {
+				t.Errorf("effectiveGoEnvFile(%q, %q, %v) = %q, want %q", tc.goos, tc.dir, tc.env, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCachedGoEnvTracksDefaultEnvFile(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("needs the go command")
+	}
+	tempRoot := t.TempDir()
+	t.Setenv("HOME", filepath.Join(tempRoot, "home"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tempRoot, "xdg"))
+	t.Setenv("AppData", filepath.Join(tempRoot, "appdata"))
+	t.Setenv("GOENV", "")
+	t.Setenv("GOFLAGS", "")
+	t.Setenv("GOEXPERIMENT", "")
+
+	freshGoEnv := func(key string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "go", "env", key)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("go env %s: %v", key, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	goenvPath := freshGoEnv("GOENV")
+	if goenvPath == "" {
+		t.Fatal("go env GOENV returned empty path")
+	}
+	rel, err := filepath.Rel(tempRoot, goenvPath)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		t.Fatalf("default GOENV %q is outside temp root %q", goenvPath, tempRoot)
+	}
+	if resolved := effectiveGoEnvFile(runtime.GOOS, "", os.Environ()); resolved != goenvPath {
+		t.Fatalf("effectiveGoEnvFile = %q, fresh go env GOENV = %q", resolved, goenvPath)
+	}
+
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod":  "module envfixture\n\ngo 1.26\n",
+		"main.go": "package main\nfunc main() {}\n",
+	})
+	p := &project{Dir: dir, Name: "Env", ID: "com.example.env", Version: "1.0.0"}
+
+	assertMatchesFresh := func(stage string, wantTags []string) {
+		t.Helper()
+		wantFlags := freshGoEnv("GOFLAGS")
+		wantExp := freshGoEnv("GOEXPERIMENT")
+
+		gotFlags, err := goFlags(t.Context(), dir, nil)
+		if err != nil {
+			t.Fatalf("%s: goFlags: %v", stage, err)
+		}
+		if gotFlags != wantFlags {
+			t.Errorf("%s: goFlags = %q, fresh go env GOFLAGS = %q", stage, gotFlags, wantFlags)
+		}
+		// Second call with unchanged configuration hits the cache.
+		missesBefore := goEnvCacheMisses.Load()
+		gotExp, err := goExperiment(t.Context(), dir, nil)
+		if err != nil {
+			t.Fatalf("%s: goExperiment: %v", stage, err)
+		}
+		if gotExp != wantExp {
+			t.Errorf("%s: goExperiment = %q, fresh go env GOEXPERIMENT = %q", stage, gotExp, wantExp)
+		}
+		gotTags, err := goTags(t.Context(), p, nil)
+		if err != nil {
+			t.Fatalf("%s: goTags: %v", stage, err)
+		}
+		if !slices.Equal(gotTags, wantTags) {
+			t.Errorf("%s: goTags = %v, want %v", stage, gotTags, wantTags)
+		}
+		if missesAfter := goEnvCacheMisses.Load(); missesAfter != missesBefore {
+			t.Errorf("%s: stable config triggered %d cache misses, want 0", stage, missesAfter-missesBefore)
+		}
+
+		// A build command in the same process sees the updated tags and experiments.
+		cmd, done, err := goBuildCommand(t.Context(), p, filepath.Join(t.TempDir(), "app"), nil, buildExtra{})
+		if err != nil {
+			t.Fatalf("%s: goBuildCommand: %v", stage, err)
+		}
+		done()
+		wantBuildTags := append(slices.Clone(wantTags), noUpdatesBuildTag)
+		i := slices.Index(cmd.Args, "-tags")
+		if i < 0 || cmd.Args[i+1] != strings.Join(wantBuildTags, ",") {
+			t.Errorf("%s: goBuildCommand args %q, want -tags %s", stage, cmd.Args, strings.Join(wantBuildTags, ","))
+		}
+		wantSmallJSONExp := ""
+		if !strings.Contains(wantExp, "jsonv2") {
+			wantSmallJSONExp = experiments(wantExp, "nojsonv2")
+		}
+		if gotCmdExp := lastEnvValue(cmd.Env, "GOEXPERIMENT"); gotCmdExp != wantSmallJSONExp {
+			t.Errorf("%s: goBuildCommand GOEXPERIMENT = %q, want %q", stage, gotCmdExp, wantSmallJSONExp)
+		}
+	}
+
+	// 1. Before default Go env file exists.
+	assertMatchesFresh("missing", nil)
+
+	// 2. Create default Go env file.
+	if err := os.MkdirAll(filepath.Dir(goenvPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(goenvPath, []byte("GOFLAGS=-tags=alpha\nGOEXPERIMENT=jsonv2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	assertMatchesFresh("created", []string{"alpha"})
+
+	// 3. Edit default Go env file.
+	if err := os.WriteFile(goenvPath, []byte("GOFLAGS=-tags=beta\nGOEXPERIMENT=nojsonv2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	assertMatchesFresh("edited", []string{"beta"})
+
+	// 4. Remove default Go env file.
+	if err := os.Remove(goenvPath); err != nil {
+		t.Fatal(err)
+	}
+	assertMatchesFresh("removed", nil)
+}
+
+func TestCachedGoEnvExplicitAndOff(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("needs the go command")
+	}
+	tempRoot := t.TempDir()
+	t.Setenv("HOME", filepath.Join(tempRoot, "home"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tempRoot, "xdg"))
+	t.Setenv("AppData", filepath.Join(tempRoot, "appdata"))
+	t.Setenv("GOENV", "")
+	t.Setenv("GOFLAGS", "")
+	t.Setenv("GOEXPERIMENT", "")
+
+	defaultPath := effectiveGoEnvFile(runtime.GOOS, "", os.Environ())
+	if defaultPath == "" {
+		t.Fatal("effectiveGoEnvFile returned empty path")
+	}
+	if err := os.MkdirAll(filepath.Dir(defaultPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(defaultPath, []byte("GOFLAGS=-tags=from_default\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+
+	// Explicit GOENV tracks creation, edits, removal, and hits cache when unchanged.
+	explicitPath := filepath.Join(tempRoot, "explicit.env")
+	t.Setenv("GOENV", explicitPath)
+
+	if got, err := goFlags(t.Context(), dir, nil); err != nil || got != "" {
+		t.Fatalf("missing explicit GOENV: goFlags = %q, %v; want empty", got, err)
+	}
+	if err := os.WriteFile(explicitPath, []byte("GOFLAGS=-tags=explicit_one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := goFlags(t.Context(), dir, nil); err != nil || got != "-tags=explicit_one" {
+		t.Fatalf("created explicit GOENV: goFlags = %q, %v; want -tags=explicit_one", got, err)
+	}
+	missesBefore := goEnvCacheMisses.Load()
+	if got, err := goFlags(t.Context(), dir, nil); err != nil || got != "-tags=explicit_one" {
+		t.Fatalf("stable explicit GOENV: goFlags = %q, %v; want -tags=explicit_one", got, err)
+	}
+	if missesAfter := goEnvCacheMisses.Load(); missesAfter != missesBefore {
+		t.Errorf("stable explicit GOENV triggered %d cache misses, want 0", missesAfter-missesBefore)
+	}
+	if err := os.WriteFile(explicitPath, []byte("GOFLAGS=-tags=explicit_two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := goFlags(t.Context(), dir, nil); err != nil || got != "-tags=explicit_two" {
+		t.Fatalf("edited explicit GOENV: goFlags = %q, %v; want -tags=explicit_two", got, err)
+	}
+	if err := os.Remove(explicitPath); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := goFlags(t.Context(), dir, nil); err != nil || got != "" {
+		t.Fatalf("removed explicit GOENV: goFlags = %q, %v; want empty", got, err)
+	}
+
+	// Relative explicit GOENV resolves against dir.
+	relPath := filepath.Join(dir, "relative.env")
+	if err := os.WriteFile(relPath, []byte("GOFLAGS=-tags=rel_one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOENV", "relative.env")
+	if got, err := goFlags(t.Context(), dir, nil); err != nil || got != "-tags=rel_one" {
+		t.Fatalf("relative GOENV: goFlags = %q, %v; want -tags=rel_one", got, err)
+	}
+	if err := os.WriteFile(relPath, []byte("GOFLAGS=-tags=rel_two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := goFlags(t.Context(), dir, nil); err != nil || got != "-tags=rel_two" {
+		t.Fatalf("edited relative GOENV: goFlags = %q, %v; want -tags=rel_two", got, err)
+	}
+
+	// GOENV=off ignores default settings file and keeps hitting cache across default edits.
+	t.Setenv("GOENV", "off")
+	if got, err := goFlags(t.Context(), dir, nil); err != nil || got != "" {
+		t.Fatalf("GOENV=off: goFlags = %q, %v; want empty", got, err)
+	}
+	missesBefore = goEnvCacheMisses.Load()
+	if err := os.WriteFile(defaultPath, []byte("GOFLAGS=-tags=changed_default\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := goFlags(t.Context(), dir, nil); err != nil || got != "" {
+		t.Fatalf("GOENV=off after default edit: goFlags = %q, %v; want empty", got, err)
+	}
+	if missesAfter := goEnvCacheMisses.Load(); missesAfter != missesBefore {
+		t.Errorf("GOENV=off triggered %d cache misses after default file edit, want 0", missesAfter-missesBefore)
+	}
+
+	// Passing GOENV= in env overrides process GOENV=off and reads the default file.
+	if got, err := goFlags(t.Context(), dir, []string{"GOENV="}); err != nil || got != "-tags=changed_default" {
+		t.Fatalf("env GOENV= override: goFlags = %q, %v; want -tags=changed_default", got, err)
+	}
+}
