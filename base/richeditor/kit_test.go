@@ -501,7 +501,7 @@ func TestLinkHrefValidationAndSafeReaders(t *testing.T) {
 			}
 			for _, p := range s.State().Plugins {
 				if p.HandleClick != nil {
-					p.HandleClick(s, 1, 1, true)
+					p.HandleClick(s, Click{Pos: 1, Over: 1, Clicks: 1, Mod: true})
 				}
 			}
 			if len(opened) != 0 {
@@ -530,7 +530,7 @@ func TestLinkHrefValidationAndSafeReaders(t *testing.T) {
 		}
 		clicked := false
 		for _, p := range s.State().Plugins {
-			if p.HandleClick != nil && p.HandleClick(s, 1, 1, true) {
+			if p.HandleClick != nil && p.HandleClick(s, Click{Pos: 1, Over: 1, Clicks: 1, Mod: true}) {
 				clicked = true
 				break
 			}
@@ -554,7 +554,7 @@ func TestLinkOpenRefusesDisallowedSchemes(t *testing.T) {
 			t.Fatalf("NewSession(%q): %v", href, err)
 		}
 		for _, p := range s.State().Plugins {
-			if p.HandleClick != nil && p.HandleClick(s, 1, 1, true) {
+			if p.HandleClick != nil && p.HandleClick(s, Click{Pos: 1, Over: 1, Clicks: 1, Mod: true}) {
 				clicked = true
 				break
 			}

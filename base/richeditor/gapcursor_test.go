@@ -1,6 +1,11 @@
 package richeditor
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/nsgotest"
+)
 
 func TestGapCursorBeforeATable(t *testing.T) {
 	v := kitSession(t, SessionConfig{Markdown: "| a | b |\n| --- | --- |\n| c | d |\n\nafter\n"})
@@ -53,7 +58,7 @@ func TestGapCursorMapsAndOpens(t *testing.T) {
 func TestGapCursorClick(t *testing.T) {
 	v := kitSession(t, SessionConfig{Markdown: "| a |\n| --- |\n| b |\n"})
 	for _, p := range v.State().Plugins {
-		if p.HandleClick != nil && p.HandleClick(v, 0, 1, false) {
+		if p.HandleClick != nil && p.HandleClick(v, Click{Pos: 0, Over: -1, Clicks: 1}) {
 			if _, ok := v.State().Selection.(*GapCursor); !ok {
 				t.Fatalf("selection %T", v.State().Selection)
 			}
@@ -61,4 +66,27 @@ func TestGapCursorClick(t *testing.T) {
 		}
 	}
 	t.Fatal("no plugin took a press in the gap")
+}
+
+func TestGapCursorClickThroughPress(t *testing.T) {
+	v := kitSession(t, SessionConfig{Markdown: "| a |\n| --- |\n| b |\n"})
+	var ref Ref
+	app := nsgotest.Start(t, func(*core.Scope) core.Node {
+		return View{
+			Editor: v,
+			Ref:    &ref,
+			Styles: Styles{Content: core.Style{Padding: core.All(20)}},
+			Style:  core.Style{Width: core.Pt(500), Height: core.Pt(300)},
+		}
+	}, nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+	app.Settle()
+	box, ok := ref.v.gapBox(0)
+	if !ok {
+		t.Fatal("no gap before the table")
+	}
+	app.PressAt("id:rich-editor-content", core.Point{X: core.Points(box.X + 40), Y: core.Points(box.Y - 8)})
+	app.Settle()
+	if _, ok := v.State().Selection.(*GapCursor); !ok {
+		t.Fatalf("selection %T at %d, want a gap cursor", v.State().Selection, v.State().Selection.Head())
+	}
 }

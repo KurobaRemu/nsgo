@@ -185,6 +185,20 @@ func (tr *Transaction) ScrollIntoView() *Transaction {
 // ScrolledIntoView says the view should reveal the selection.
 func (tr *Transaction) ScrolledIntoView() bool { return tr.scroll }
 
+// Click is a press on the editor.
+type Click struct {
+	// Pos is the caret-clamped position nearest the press, or the gap
+	// position between blocks when the press lands in one.
+	Pos int
+	// Over is the document position of the character or inline leaf whose
+	// drawn box contains the press, or -1 outside drawn glyphs.
+	Over int
+	// Clicks counts consecutive clicks.
+	Clicks int
+	// Mod says the platform's modifier key was held.
+	Mod bool
+}
+
 // Plugin is optional behavior over a state: a field in the state, hooks on
 // transactions and hooks on the view's events, asked in plugin order, the
 // first true consuming the event.
@@ -209,8 +223,8 @@ type Plugin struct {
 	// ClipboardTextSerializer returns the plain text for Copy and Cut.
 	// The first serializer in plugin order is used. The default is SliceToText.
 	ClipboardTextSerializer func(slice *Slice) string
-	// HandleClick hears a press at pos, Clicks in a row, Mod held or not.
-	HandleClick func(v *Session, pos, clicks int, mod bool) bool
+	// HandleClick hears a press.
+	HandleClick func(v *Session, c Click) bool
 	// Decorations are what the view draws without changing the document.
 	Decorations func(s *State) []Decoration
 }

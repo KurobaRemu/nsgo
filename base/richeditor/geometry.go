@@ -4,6 +4,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"unicode/utf16"
 
 	"github.com/nsgo-dev/nsgo/core"
 )
@@ -129,6 +130,75 @@ func (v *rv) PosAtCoords(x, y float64) (int, bool) {
 		return b.pos + 1, true
 	}
 	return b.pos + 1 + b.docOf(t), true
+}
+
+// overAt is the document position of the drawn character or inline leaf at
+// pt, or -1 outside drawn glyphs.
+func (v *rv) overAt(pt core.Point) int {
+	b := v.hit(float64(pt.X), float64(pt.Y))
+	if b == nil {
+		return -1
+	}
+	frame, ok := v.boxOf(b)
+	if !ok {
+		return -1
+	}
+	local := core.Point{X: pt.X - core.Points(frame.X), Y: pt.Y - core.Points(frame.Y)}
+	if at, _, ok := b.ref.TextCaretAt(local); ok {
+		for i, r := range b.runs {
+			if r.docLen == 0 || r.textLen == 0 || at < r.textAt || at > r.textAt+r.textLen {
+				continue
+			}
+			if pos := v.overRun(b, local, i, at); pos >= 0 {
+				return pos
+			}
+		}
+	}
+	for i, r := range b.runs {
+		if r.docLen == 0 || r.textLen == 0 {
+			continue
+		}
+		if !containsRangeBox(b.ref.TextRangeBoxes(r.textAt, r.textAt+r.textLen), local) {
+			continue
+		}
+		if pos := v.overRun(b, local, i, -1); pos >= 0 {
+			return pos
+		}
+	}
+	return -1
+}
+
+// overRun finds the document position of the drawn character in run i at
+// local, testing the runes beside caret when caret is not negative.
+func (v *rv) overRun(b *block, local core.Point, i, caret int) int {
+	r := b.runs[i]
+	p := b.pieces[i]
+	if r.atom {
+		if containsRangeBox(b.ref.TextRangeBoxes(r.textAt, r.textAt+r.textLen), local) {
+			return b.pos + 1 + r.docAt
+		}
+		return -1
+	}
+	textAt, docAt := r.textAt, r.docAt
+	for _, ch := range p.text {
+		n := max(utf16.RuneLen(ch), 1)
+		if (caret < 0 || textAt <= caret && caret <= textAt+n) &&
+			containsRangeBox(b.ref.TextRangeBoxes(textAt, textAt+n), local) {
+			return b.pos + 1 + docAt
+		}
+		textAt += n
+		docAt += n
+	}
+	return -1
+}
+
+func containsRangeBox(boxes []core.Bounds, pt core.Point) bool {
+	for _, box := range boxes {
+		if box.Contains(pt) {
+			return true
+		}
+	}
+	return false
 }
 
 // blockInDirection reports whether frame lies beyond bounds in direction dir,

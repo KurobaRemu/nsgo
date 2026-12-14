@@ -244,11 +244,11 @@ func GapCursorPlugin() *Plugin {
 			}
 			return false
 		},
-		HandleClick: func(v *Session, pos, clicks int, _ bool) bool {
-			if !v.editable || clicks != 1 {
+		HandleClick: func(v *Session, c Click) bool {
+			if !v.editable || c.Clicks != 1 {
 				return false
 			}
-			r := v.state.Doc.Resolve(pos)
+			r := v.state.Doc.Resolve(c.Pos)
 			if !GapCursorValid(r) {
 				return false
 			}

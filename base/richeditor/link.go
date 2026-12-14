@@ -109,16 +109,15 @@ func Link(o LinkOptions) Extension {
 		Plugins: func(s *Schema) []*Plugin {
 			t := s.Marks["link"]
 			plugin := &Plugin{Key: "link",
-				HandleClick: func(v *Session, pos, clicks int, mod bool) bool {
-					if o.NoOpenOnClick || clicks != 1 || !mod && v.Editable() {
+				HandleClick: func(v *Session, c Click) bool {
+					if o.NoOpenOnClick || c.Clicks != 1 || !c.Mod && v.Editable() || c.Over < 0 {
 						return false
 					}
-					m := t.IsInSet(v.State().Doc.Resolve(pos).MarksHere())
-					if m == nil {
-						if after := v.State().Doc.Resolve(pos).NodeAfter(); after != nil {
-							m = t.IsInSet(after.Marks)
-						}
+					after := v.State().Doc.Resolve(c.Over).NodeAfter()
+					if after == nil {
+						return false
 					}
+					m := t.IsInSet(after.Marks)
 					if m == nil {
 						return false
 					}

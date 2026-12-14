@@ -706,8 +706,9 @@ func (v *rv) pressDown(pt core.Point, clicks int, mods core.Modifiers) {
 		at = gap
 	}
 	st := v.s.State()
+	click := Click{Pos: at, Over: v.overAt(pt), Clicks: clicks, Mod: mod}
 	for _, p := range st.Plugins {
-		if p.HandleClick != nil && p.HandleClick(v.s, at, clicks, mod) {
+		if p.HandleClick != nil && p.HandleClick(v.s, click) {
 			return
 		}
 	}
