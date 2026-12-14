@@ -162,6 +162,10 @@ type Tree struct {
 	// gesture moves, and previewed the view it moves, until the gesture ends.
 	previewing *backHandler
 	previewed  NodeID
+	// backProgress is the back handler whose BackOptions.OnProgress owns
+	// the active predictive back gesture, and backEdge its starting edge.
+	backProgress *backHandler
+	backEdge     BackEdge
 	// history is the depth ItemHistory last sent, which historyAgain
 	// sends again, and historyTaken its BackTaken.
 	history      int
@@ -3114,6 +3118,13 @@ func (t *Tree) Dispatch(ev driver.Event) {
 			}
 		}
 		t.previewing, t.previewed = nil, 0
+		if t.backProgress != nil {
+			if ev.ID == 0 && ev.Phase == driver.GestureEnded {
+				t.finishBackProgress()
+			} else {
+				t.cancelBackProgress()
+			}
+		}
 		n := t.node(ev.ID)
 		// Escape on a view of an overlay is that overlay's, a confined owner's only while the focus is within it.
 		var overlay *node
@@ -3140,10 +3151,14 @@ func (t *Tree) Dispatch(ev driver.Event) {
 		return
 	case driver.EventBackCancelled:
 		t.previewing, t.previewed = nil, 0
+		t.cancelBackProgress()
 		t.peek(nil, nil)
 		return
+	case driver.EventBackProgress:
+		t.backProgressed(ev)
+		return
 	case driver.EventBackStarted:
-		moving, uncovered, scrim := t.backPreview()
+		moving, uncovered, scrim := t.backPreview(ev)
 		t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemBackPreview, ID: moving, Uncovered: uncovered, Scrim: scrim})
 		t.changed = true
 		return

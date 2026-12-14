@@ -287,6 +287,7 @@ var eventKindNames = map[EventKind]string{
 	EventMemoryPressure:        "EventMemoryPressure",
 	EventVirtualScroll:         "EventVirtualScroll",
 	EventScreenSearch:          "EventScreenSearch",
+	EventBackProgress:          "EventBackProgress",
 }
 
 // String returns the kind's name, as a log or an event prints it.
