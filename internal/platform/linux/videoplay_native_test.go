@@ -426,6 +426,7 @@ func TestVideoPrerollStallReportsLoadError(t *testing.T) {
 	var setSource func(string)
 	loads := make(chan core.VideoInfo, 4)
 	failures := make(chan error, 4)
+	pauses := make(chan core.VideoPauseReason, 4)
 	w := startTestWindow(t, func(cx *core.Scope) core.Node {
 		src := core.NewSignal(cx, "")
 		setSource = func(s string) { cx.Post(func() { src.Set(s) }) }
@@ -434,6 +435,7 @@ func TestVideoPrerollStallReportsLoadError(t *testing.T) {
 			Muted:      true,
 			Style:      core.Style{Width: core.Pt(240), Height: core.Pt(180)},
 			OnLoad:     func(info core.VideoInfo) { loads <- info },
+			OnPause:    func(r core.VideoPauseReason) { pauses <- r },
 			OnError:    func(err error) { failures <- err },
 		}
 	}, Options{Width: 300, Height: 240})
@@ -477,7 +479,7 @@ func TestVideoPrerollStallReportsLoadError(t *testing.T) {
 	})
 
 	w.onLoop(t, func() {
-		videoPrerollTimeout = 250 * time.Millisecond
+		videoPrerollTimeout = time.Second
 		videoPipelineHook = func(pipeline uintptr) {
 			if stallActive.Load() {
 				gSignalConnect(pipeline, "source-setup", blockSource, 0)
@@ -505,12 +507,14 @@ func TestVideoPrerollStallReportsLoadError(t *testing.T) {
 		t.Fatal("stalled video did not report a load error within the preroll timeout")
 	}
 
-	// Releasing the blocked source must not deliver a late OnLoad from the retired pipeline.
+	// Releasing the blocked source must not deliver a late OnLoad or spurious OnPause.
 	release()
 	time.Sleep(200 * time.Millisecond)
 	select {
 	case info := <-loads:
 		t.Fatalf("retired stalled pipeline delivered late OnLoad: %+v", info)
+	case r := <-pauses:
+		t.Fatalf("stalled video delivered spurious OnPause: %v", r)
 	default:
 	}
 
@@ -551,7 +555,7 @@ func TestVideoPrerollStallReportsLoadError(t *testing.T) {
 				w.onLoop(t, func() { videoPrerollTimeout = origTimeout })
 			})
 
-			w.onLoop(t, func() { videoPrerollTimeout = 250 * time.Millisecond })
+			w.onLoop(t, func() { videoPrerollTimeout = time.Second })
 			setSource(srv.URL + "/stall.webm")
 
 			select {
@@ -568,6 +572,11 @@ func TestVideoPrerollStallReportsLoadError(t *testing.T) {
 				t.Fatalf("stalled HTTP video unexpectedly loaded: %+v", info)
 			case <-time.After(5 * time.Second):
 				t.Fatal("stalled HTTP video did not time out before souphttpsrc's own timeout")
+			}
+			select {
+			case r := <-pauses:
+				t.Fatalf("stalled HTTP video delivered spurious OnPause: %v", r)
+			default:
 			}
 			releaseHTTP()
 		})

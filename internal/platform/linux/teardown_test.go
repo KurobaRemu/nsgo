@@ -584,6 +584,16 @@ func TestVideoPrerollProgressResetsTimeoutMonotonically(t *testing.T) {
 		t.Fatalf("media info resets = %d, want 6 (added=%v)", len(added), added)
 	}
 
+	// Once dying, further signals do not re-arm the cancelled load timeout.
+	v.dying = true
+	w.stopLoadTimeout(v.video)
+	beforeDying := len(added)
+	videoStreamBuffer(0, 75, stream)
+	if len(added) != beforeDying {
+		t.Fatalf("signals while dying re-armed timeout: before=%d after=%d", beforeDying, len(added))
+	}
+	v.dying = false
+
 	// Once loaded, further signals do not arm a new load timeout.
 	v.video.loaded = true
 	w.stopLoadTimeout(v.video)
@@ -603,9 +613,14 @@ func TestVideoLoadTimeoutReportsErrorAndRetiresPlayer(t *testing.T) {
 	origSourceRemove := gSourceRemove
 	origDisconnect := gSignalHandlerDisconnect
 	origSetPlaying := gtkMediaStreamSetPlaying
+	origGetPlaying := gtkMediaStreamGetPlaying
+	origGetEnded := gtkMediaStreamGetEnded
+	origGetError := gtkMediaStreamGetError
 	origMediaClear := gtkMediaFileClear
 	origUnref := gObjectUnref
 	origGtkError := videoGST.gtkError
+	origNewError := videoGST.newError
+	origIOErrorQuark := videoGST.ioErrorQuark
 	origFindSource := videoGST.findSource
 	origDestroySource := videoGST.destroySource
 	origPipeline := videoGST.pipeline
@@ -617,9 +632,14 @@ func TestVideoLoadTimeoutReportsErrorAndRetiresPlayer(t *testing.T) {
 		gSourceRemove = origSourceRemove
 		gSignalHandlerDisconnect = origDisconnect
 		gtkMediaStreamSetPlaying = origSetPlaying
+		gtkMediaStreamGetPlaying = origGetPlaying
+		gtkMediaStreamGetEnded = origGetEnded
+		gtkMediaStreamGetError = origGetError
 		gtkMediaFileClear = origMediaClear
 		gObjectUnref = origUnref
 		videoGST.gtkError = origGtkError
+		videoGST.newError = origNewError
+		videoGST.ioErrorQuark = origIOErrorQuark
 		videoGST.findSource = origFindSource
 		videoGST.destroySource = origDestroySource
 		videoGST.pipeline = origPipeline
@@ -629,15 +649,18 @@ func TestVideoLoadTimeoutReportsErrorAndRetiresPlayer(t *testing.T) {
 	})
 
 	var disposed atomic.Bool
-	var clearCalls int
+	var clearCalls, gtkErrorCalls int
+	var streamErr uintptr
 	var removed []uint32
 	gTimeoutAdd = func(_ uint32, _ uintptr, _ uintptr) uint32 { return 77 }
 	gSourceRemove = func(id uint32) { removed = append(removed, id) }
 	gSignalHandlerDisconnect = func(uintptr, uint64) {}
-	gtkMediaStreamSetPlaying = func(uintptr, int32) {}
-	gtkMediaFileClear = func(uintptr) { clearCalls++ }
+	gtkMediaStreamGetPlaying = func(uintptr) int32 { return 0 }
+	gtkMediaStreamGetEnded = func(uintptr) int32 { return 0 }
+	gtkMediaStreamGetError = func(uintptr) uintptr { return streamErr }
 	gObjectUnref = func(uintptr) {}
-	videoGST.gtkError = nil
+	videoGST.newError = func(_ uint32, _ int32, _ *byte) uintptr { return 0x444 }
+	videoGST.ioErrorQuark = func() uint32 { return 1 }
 	videoGST.findSource = func(uintptr, uintptr) uintptr { return 0 }
 	videoGST.destroySource = func(uintptr) {}
 	videoGST.pipeline = func(uintptr) uintptr { return 0x333 }
@@ -648,7 +671,7 @@ func TestVideoLoadTimeoutReportsErrorAndRetiresPlayer(t *testing.T) {
 	videoGST.runDispose = func(uintptr) { disposed.Store(true) }
 	videoPrerollTimeout = 100 * time.Millisecond
 
-	events := make(chan driver.Event, 4)
+	events := make(chan driver.Event, 8)
 	eng := engine.Start(noopPlatform{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{
 		Event: func(_ uint32, ev driver.Event) {
 			events <- ev
@@ -658,18 +681,39 @@ func TestVideoLoadTimeoutReportsErrorAndRetiresPlayer(t *testing.T) {
 
 	const stream uintptr = 0x6262
 	w := &window{engine: eng, natives: map[uintptr]*view{}}
+	w.handle = registerWindow(w)
+	t.Cleanup(func() { windowHandles.Delete(w.handle) })
+	// Simulate GTK firing notify::playing (and notify::error) when the stream is paused or errored.
+	gtkMediaStreamSetPlaying = func(s uintptr, playing int32) {
+		if playing == 0 {
+			videoPlayingCallback(s, 0, w.handle)
+		}
+	}
+	videoGST.gtkError = func(s uintptr, err uintptr) {
+		gtkErrorCalls++
+		streamErr = err
+		videoPlayingCallback(s, 0, w.handle)
+		videoErrorCallback(s, 0, w.handle)
+	}
+	gtkMediaFileClear = func(s uintptr) {
+		clearCalls++
+		videoPlayingCallback(s, 0, w.handle)
+	}
+
 	v := &view{
 		id:     11,
 		win:    w,
-		events: (1 << driver.EventError) | (1 << driver.EventBuffer),
+		events: (1 << driver.EventError) | (1 << driver.EventBuffer) | (1 << driver.EventVideoPause),
 	}
 	p := &gstVideo{w: w, v: v, stream: stream, play: 0x111, adapter: 0x222}
 	v.video = &video{
 		stream:    stream,
 		player:    p,
 		buffering: true,
+		playing:   true,
 		config:    driver.VideoConfig{Source: "https://video.example/stalled.webm"},
 	}
+	v.video.playback.Applied(true)
 	w.natives[stream] = v
 	gstVideos[stream] = p
 	t.Cleanup(func() { delete(gstVideos, stream) })
@@ -692,6 +736,9 @@ func TestVideoLoadTimeoutReportsErrorAndRetiresPlayer(t *testing.T) {
 	if !v.video.failed {
 		t.Fatal("timeout did not mark video failed")
 	}
+	if gtkErrorCalls != 1 {
+		t.Fatalf("videoGST.gtkError calls = %d, want 1", gtkErrorCalls)
+	}
 	if v.video.loadTimer != 0 || v.video.loadTimerData != 0 {
 		t.Fatalf("timeout did not clear timer state: timer=%d data=%d", v.video.loadTimer, v.video.loadTimerData)
 	}
@@ -702,13 +749,15 @@ func TestVideoLoadTimeoutReportsErrorAndRetiresPlayer(t *testing.T) {
 		t.Fatalf("timeout did not retire play handle: %#x", p.play)
 	}
 
-	// Collect buffering-off and error events.
+	// Collect buffering-off and error events; notify::playing must not emit a spurious pause.
 	var gotBufferOff, gotError bool
 	deadline := time.After(2 * time.Second)
 	for !(gotBufferOff && gotError) {
 		select {
 		case ev := <-events:
 			switch ev.Kind {
+			case driver.EventVideoPause:
+				t.Fatalf("timeout emitted spurious EventVideoPause: %+v", ev)
 			case driver.EventBuffer:
 				if !ev.Buffering {
 					gotBufferOff = true
@@ -722,6 +771,11 @@ func TestVideoLoadTimeoutReportsErrorAndRetiresPlayer(t *testing.T) {
 		case <-deadline:
 			t.Fatalf("timed out waiting for events: bufferOff=%v error=%v", gotBufferOff, gotError)
 		}
+	}
+	select {
+	case ev := <-events:
+		t.Fatalf("unexpected extra event after timeout: %+v", ev)
+	default:
 	}
 
 	// Closing the stream after timeout must not call gtkMediaFileClear on NsgoMediaStream
@@ -738,5 +792,35 @@ func TestVideoLoadTimeoutReportsErrorAndRetiresPlayer(t *testing.T) {
 	}
 	if !disposed.Load() {
 		t.Fatal("retired player was not disposed")
+	}
+
+	// Fallback GtkMediaFile path: clearing the stream must also not emit a spurious pause.
+	const fallbackStream uintptr = 0x7373
+	v2 := &view{
+		id:     12,
+		win:    w,
+		events: (1 << driver.EventError) | (1 << driver.EventVideoPause),
+	}
+	v2.video = &video{
+		stream:  fallbackStream,
+		playing: true,
+		config:  driver.VideoConfig{Source: "https://video.example/fallback.webm"},
+	}
+	v2.video.playback.Applied(true)
+	w.natives[fallbackStream] = v2
+	w.startLoadTimeout(v2)
+	if got := videoLoadTimeoutCallback(v2.video.loadTimerData); got != 0 {
+		t.Fatalf("fallback callback returned %d, want 0", got)
+	}
+	if clearCalls != 1 {
+		t.Fatalf("fallback gtkMediaFileClear calls = %d, want 1", clearCalls)
+	}
+	select {
+	case ev := <-events:
+		if ev.Kind != driver.EventError || ev.Index != driver.VideoErrorOther || ev.Text != videoPrerollTimeoutMessage {
+			t.Fatalf("unexpected fallback event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for fallback EventError")
 	}
 }

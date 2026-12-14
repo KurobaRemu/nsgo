@@ -280,7 +280,7 @@ func (w *window) stopProgress(vd *video) {
 // startLoadTimeout arms or resets the preroll stall timer for a loading video.
 func (w *window) startLoadTimeout(v *view) {
 	vd := v.video
-	if vd == nil || vd.stream == 0 || vd.loaded || vd.failed {
+	if w.closing.Load() || v.deleted || v.dying || vd == nil || vd.stream == 0 || vd.loaded || vd.failed {
 		return
 	}
 	w.stopLoadTimeout(vd)
@@ -460,15 +460,17 @@ func (w *window) failVideoLoadTimeout(v *view) {
 		// Retire the stalled GstPlay pipeline off the GTK thread while keeping
 		// vd.player non-nil so closeStream treats vd.stream as NsgoMediaStream.
 		vd.player.close()
+	}
+	// Mark failed before setting GTK's stream error or clearing GtkMediaFile
+	// so GTK's notify::playing cannot report a spurious controls pause.
+	w.failVideo(v, videoPrerollTimeoutMessage)
+	if vd.player != nil {
 		if videoGST.gtkError != nil && videoGST.newError != nil && videoGST.ioErrorQuark != nil && gtkMediaStreamGetError(vd.stream) == 0 {
 			const ioErrorTimedOut = 24 // G_IO_ERROR_TIMED_OUT
 			videoGST.gtkError(vd.stream, videoGST.newError(videoGST.ioErrorQuark(), ioErrorTimedOut, cstr(videoPrerollTimeoutMessage)))
 		}
 	} else {
 		gtkMediaFileClear(vd.stream)
-	}
-	if !vd.failed {
-		w.failVideo(v, videoPrerollTimeoutMessage)
 	}
 }
 
