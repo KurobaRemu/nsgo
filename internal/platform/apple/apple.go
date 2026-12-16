@@ -120,7 +120,19 @@ func symbol(lib uintptr, name string) uintptr {
 // allocates, at twice the cost of the call or more, and canvases make
 // thousands of these calls a frame.
 func registerSyscall(fn any, lib uintptr, name string) {
-	sym := symbol(lib, name)
+	registerSyscallAt(fn, symbol(lib, name))
+}
+
+// registerOptionalSyscall is registerSyscall when lib may not export name,
+// leaving fn nil if it does not.
+func registerOptionalSyscall(fn any, lib uintptr, name string) {
+	sym, err := purego.Dlsym(lib, name)
+	if err == nil && sym != 0 {
+		registerSyscallAt(fn, sym)
+	}
+}
+
+func registerSyscallAt(fn any, sym uintptr) {
 	switch fn := fn.(type) {
 	case *func(uintptr):
 		*fn = func(a uintptr) { purego.SyscallN(sym, a) }
@@ -134,6 +146,8 @@ func registerSyscall(fn any, lib uintptr, name string) {
 		*fn = func(a uintptr, i int) uintptr { r, _, _ := purego.SyscallN(sym, a, uintptr(i)); return r }
 	case *func(uintptr, uintptr, uintptr) uintptr:
 		*fn = func(a, b, c uintptr) uintptr { r, _, _ := purego.SyscallN(sym, a, b, c); return r }
+	case *func(uintptr, uintptr) uintptr:
+		*fn = func(a, b uintptr) uintptr { r, _, _ := purego.SyscallN(sym, a, b); return r }
 	case *func(uintptr, uintptr):
 		*fn = func(a, b uintptr) { purego.SyscallN(sym, a, b) }
 	case *func(uintptr, int32):
@@ -146,6 +160,16 @@ func registerSyscall(fn any, lib uintptr, name string) {
 // constant reads a global CFStringRef constant of lib.
 func constant(lib uintptr, name string) uintptr {
 	addr := symbol(lib, name)
+	return **(**uintptr)(unsafe.Pointer(&addr))
+}
+
+// optionalConstant reads a global constant of lib, or 0 when lib does not
+// export it.
+func optionalConstant(lib uintptr, name string) uintptr {
+	addr, err := purego.Dlsym(lib, name)
+	if err != nil || addr == 0 {
+		return 0
+	}
 	return **(**uintptr)(unsafe.Pointer(&addr))
 }
 

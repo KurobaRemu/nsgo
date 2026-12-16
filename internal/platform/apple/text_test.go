@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/png"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -20,6 +21,141 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
+
+func TestFramesetterUnboundedThreshold(t *testing.T) {
+	if ctFramesetterCreateWithTypesetter == nil || ctTypesetterCreateWithOptions == nil || unboundedTypesetterOptions == 0 {
+		t.Fatal("CoreText unbounded typesetter is unavailable")
+	}
+	for _, units := range []int{0, 1, coreTextUnboundedThreshold - 1, coreTextUnboundedThreshold} {
+		if framesetterTakesUnbounded(units) {
+			t.Errorf("framesetterTakesUnbounded(%d) = true, want the default framesetter", units)
+		}
+	}
+	for _, units := range []int{coreTextUnboundedThreshold + 1, coreTextUnboundedThreshold + 2, 20000} {
+		if !framesetterTakesUnbounded(units) {
+			t.Errorf("framesetterTakesUnbounded(%d) = false, want the unbounded typesetter", units)
+		}
+	}
+}
+
+func repeatedUTF16Prefix(phrase string, n int) string {
+	var b strings.Builder
+	phraseLen := driver.UTF16Len(phrase)
+	for units := 0; units < n; units += phraseLen {
+		b.WriteString(phrase)
+	}
+	return driver.ClipUTF16(b.String(), n)
+}
+
+func framesetterFrameAndRanges(fs uintptr, width, height float64) (uintptr, []cfRange) {
+	path := rectPath(CGSize{Width: width, Height: height})
+	defer cgPathRelease(path)
+	frame := ctFramesetterCreateFrame(fs, 0, 0, path, 0)
+	lines := ctFrameGetLines(frame)
+	n := cfArrayGetCount(lines)
+	ranges := make([]cfRange, n)
+	for i := range n {
+		ranges[i] = ctLineGetStringRange(cfArrayGetValueAtIndex(lines, i))
+	}
+	return frame, ranges
+}
+
+// TestLongParagraphLaysOutWithoutCoreTextLimit checks paragraphs around
+// CoreText's 10,240 UTF-16 code unit limit: a 10,240-unit paragraph matches
+// the default and unbounded framesetters, while a 10,241-unit paragraph
+// matches only the unbounded typesetter instead of
+// CTFramesetterCreateWithAttributedString.
+func TestLongParagraphLaysOutWithoutCoreTextLimit(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS CoreText regression")
+	}
+	if ctFramesetterCreateWithTypesetter == nil || ctTypesetterCreateWithOptions == nil || unboundedTypesetterOptions == 0 {
+		t.Fatal("CoreText unbounded typesetter is unavailable")
+	}
+	const width driver.Points = 340
+	style := driver.TextStyle{Font: driver.Font{Size: 14}, Color: driver.RGB(0)}
+	for _, paragraph := range []struct {
+		name   string
+		phrase string
+	}{
+		{"English", "The quick brown fox jumps over the lazy dog while the river winds past the old stone bridge and into the quiet valley beyond the hills. "},
+		{"CJK+Latin", "Today we walked through the old city streets 今天天气很好，我们在公园里散步，还顺路去街角书店买了几本新书。 "},
+	} {
+		for _, units := range []int{coreTextUnboundedThreshold, coreTextUnboundedThreshold + 1} {
+			t.Run(fmt.Sprintf("%s/%d", paragraph.name, units), func(t *testing.T) {
+				text := repeatedUTF16Prefix(paragraph.phrase, units)
+				if got := driver.UTF16Len(text); got != units {
+					t.Fatalf("paragraph has %d UTF-16 units, want %d", got, units)
+				}
+				p := TextEngine{}.Prepare(&driver.AttributedText{Text: text, Style: style}).(*prepared)
+				defer p.Release()
+				if p.utf16Len != units {
+					t.Fatalf("prepared string has %d UTF-16 units, want %d", p.utf16Len, units)
+				}
+				if got, want := framesetterTakesUnbounded(units), units > coreTextUnboundedThreshold; got != want {
+					t.Fatalf("framesetterTakesUnbounded(%d) = %v, want %v", units, got, want)
+				}
+
+				unboundedTS := ctTypesetterCreateWithOptions(p.str, unboundedTypesetterOptions)
+				if unboundedTS == 0 {
+					t.Fatal("CTTypesetterCreateWithAttributedStringAndOptions returned nil")
+				}
+				unboundedFS := ctFramesetterCreateWithTypesetter(unboundedTS)
+				cfRelease(unboundedTS)
+				if unboundedFS == 0 {
+					t.Fatal("CTFramesetterCreateWithTypesetter returned nil")
+				}
+				defer Release(unboundedFS)
+				defaultFS := ctFramesetterCreate(p.str)
+				defer Release(defaultFS)
+
+				wrapWidth := float64(width) + wrapSlack
+				refFrame, refRanges := framesetterFrameAndRanges(unboundedFS, wrapWidth, tall)
+				defer Release(refFrame)
+				_, _, _, refHeight, refWidth := stackFrameLines(refFrame, ctFrameGetLines(refFrame), len(refRanges), tall, p.strut)
+				wantSize := driver.Size{Width: withinSlack(refWidth, width), Height: driver.Points(refHeight)}
+				size := p.Measure(width)
+				if size != wantSize {
+					t.Errorf("Measure(%v) = %v, unbounded framesetter gives %v", width, size, wantSize)
+				}
+
+				defaultFrame, defaultRanges := framesetterFrameAndRanges(defaultFS, wrapWidth, tall)
+				Release(defaultFrame)
+				if units == coreTextUnboundedThreshold {
+					if !slices.Equal(defaultRanges, refRanges) {
+						t.Fatalf("default framesetter disagrees with unbounded at %d UTF-16 units", units)
+					}
+				} else if slices.Equal(defaultRanges, refRanges) {
+					t.Fatalf("default framesetter still matches unbounded at %d UTF-16 units; this paragraph does not exercise the CoreText limit", units)
+				}
+
+				l := p.Layout(driver.Size{Width: width, Height: size.Height}).(*Layout)
+				defer l.Release()
+				if l.frame != 0 {
+					t.Fatal("layout should defer making its frame")
+				}
+				lines := l.TextLines()
+				if l.frame == 0 {
+					t.Fatal("Layout.laid did not create its frame")
+				}
+				if len(lines) != len(refRanges) {
+					t.Fatalf("TextLines has %d lines, unbounded framesetter has %d", len(lines), len(refRanges))
+				}
+				for i, line := range lines {
+					r := refRanges[i]
+					start, end := driver.UTF16Offset(text, r.Location), driver.UTF16Offset(text, r.Location+r.Length)
+					if line.Start != start || line.End != end {
+						t.Errorf("line %d UTF-8 range [%d,%d), want [%d,%d) from unbounded framesetter", i, line.Start, line.End, start, end)
+					}
+					start, end = driver.UTF16Units(text, line.Start), driver.UTF16Units(text, line.End)
+					if start != r.Location || end != r.Location+r.Length {
+						t.Errorf("line %d UTF-16 range [%d,%d), want [%d,%d)", i, start, end, r.Location, r.Location+r.Length)
+					}
+				}
+			})
+		}
+	}
+}
 
 func TestFittedColumnKeepsWrappedTextAboveNextItem(t *testing.T) {
 	root := core.NewRoot(core.RootOptions{})

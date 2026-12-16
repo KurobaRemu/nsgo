@@ -91,6 +91,15 @@ var (
 	ctFontCreateCopyWithAttrs       func(font uintptr, size float64, matrix *affine, desc uintptr) uintptr
 )
 
+// The unbounded typesetter option and the CoreText calls that use it are
+// optional at load time so long text falls back to the default framesetter if
+// a symbol or constant is unavailable.
+var (
+	ctFramesetterCreateWithTypesetter func(uintptr) uintptr
+	ctTypesetterCreateWithOptions     func(uintptr, uintptr) uintptr
+	unboundedTypesetterOptions        uintptr
+)
+
 // A CFRange or CGSize argument above is declared as its two fields: both
 // arm64 and x86-64 pass these 16-byte structs in two registers, as they
 // pass two such scalars, and purego works out a struct argument's layout
@@ -126,6 +135,8 @@ func loadText(cf, cg uintptr) {
 	reg(&ctFontGetMatrix, ct, "CTFontGetMatrix")
 	reg(&ctParagraphStyleCreate, ct, "CTParagraphStyleCreate")
 	registerSyscall(&ctFramesetterCreate, ct, "CTFramesetterCreateWithAttributedString")
+	registerOptionalSyscall(&ctFramesetterCreateWithTypesetter, ct, "CTFramesetterCreateWithTypesetter")
+	registerOptionalSyscall(&ctTypesetterCreateWithOptions, ct, "CTTypesetterCreateWithAttributedStringAndOptions")
 	reg(&ctFramesetterSuggestSize, ct, "CTFramesetterSuggestFrameSizeWithConstraints")
 	reg(&ctFramesetterCreateFrame, ct, "CTFramesetterCreateFrame")
 	registerSyscall(&ctFrameGetLines, ct, "CTFrameGetLines")
@@ -178,6 +189,11 @@ func loadText(cf, cg uintptr) {
 	attrHidden = CFString("NSGoHidden")
 	attrTruncToken = CFString("NSGoTruncToken")
 	hiddenAttrVal = int32Number(1)
+	unboundedOption := optionalConstant(ct, "kCTTypesetterOptionAllowUnboundedLayout")
+	trueValue := optionalConstant(cf, "kCFBooleanTrue")
+	if unboundedOption != 0 && trueValue != 0 {
+		unboundedTypesetterOptions = dictionary([]uintptr{unboundedOption}, []uintptr{trueValue})
+	}
 	syntheticObliqueData = cfDataCreate(0, (*byte)(unsafe.Pointer(&syntheticObliqueMatrix)), int(unsafe.Sizeof(syntheticObliqueMatrix)))
 	reg(&ctFontDescriptorCreateWithAttrs, ct, "CTFontDescriptorCreateWithAttributes")
 	reg(&ctFontDescriptorCopyAttr, ct, "CTFontDescriptorCopyAttribute")
@@ -921,6 +937,7 @@ func (TextEngine) Prepare(t *driver.AttributedText) driver.PreparedText {
 		decos = decorations(t, toUTF16)
 	}
 	str := attributed(t, laid, toUTF16, fonts)
+	utf16Len := cfAttributedStringLength(str)
 	strut := fontStrut(t.Style.Font)
 	if t.Style.LineHeight > 0 {
 		strut.minLineHeight = float64(t.Style.LineHeight)
@@ -928,7 +945,7 @@ func (TextEngine) Prepare(t *driver.AttributedText) driver.PreparedText {
 			strut.maxLineHeight = float64(t.Style.LineHeight)
 		}
 	}
-	p := &prepared{str: str, style: t.Style, maxLines: t.MaxLines, ellipsize: t.Ellipsize,
+	p := &prepared{str: str, utf16Len: utf16Len, style: t.Style, maxLines: t.MaxLines, ellipsize: t.Ellipsize,
 		shadow: t.Shadow, strut: strut, hasHidden: t.HasHidden(), plainASCII: plainASCII, text: t.Text, toUTF8: toUTF8,
 		toUTF16: toUTF16, pads: pads, decos: decos, atts: t.Attachments, fonts: fonts}
 	p.oneLine = oneLineFast && (plainASCII || len(t.Spans) == 0 && isSingleLine(t.Text)) && len(t.Attachments) == 0 && len(p.decos) == 0 && t.Style.LineHeight == 0
@@ -977,6 +994,7 @@ type prepared struct {
 	// fs is made when first needed: a text on one line never needs it
 	// (oneLine).
 	str, fs     uintptr
+	utf16Len    int
 	style       driver.TextStyle
 	maxLines    int
 	ellipsize   driver.EllipsizeMode
@@ -1008,6 +1026,44 @@ type prepared struct {
 	lineWidth, lineHeight, ascent, descent float64
 }
 
+// coreTextUnboundedThreshold is the largest paragraph length, in UTF-16
+// code units, that CoreText's default framesetter wraps consistently. On
+// macOS, CTFramesetterCreateWithAttributedString changes line breaking above
+// 10,240 UTF-16 code units: from 10,241, English prose and mixed CJK+Latin
+// paragraphs rewrap early. Longer paragraphs use a typesetter with
+// kCTTypesetterOptionAllowUnboundedLayout.
+const coreTextUnboundedThreshold = 10240
+
+// framesetterTakesUnbounded reports whether a paragraph of utf16Len UTF-16
+// code units uses the unbounded typesetter path and that path is available.
+func framesetterTakesUnbounded(utf16Len int) bool {
+	return utf16Len > coreTextUnboundedThreshold &&
+		ctFramesetterCreateWithTypesetter != nil &&
+		ctTypesetterCreateWithOptions != nil &&
+		unboundedTypesetterOptions != 0
+}
+
+// createFramesetter returns a framesetter for str, a CFAttributedString of
+// utf16Len UTF-16 code units. Short paragraphs keep CoreText's default
+// framesetter; longer ones use a typesetter that allows unbounded layout.
+// prepared measurement and deferred layout share this factory so they always
+// measure and draw with the same configuration.
+func createFramesetter(str uintptr, utf16Len int) uintptr {
+	if !framesetterTakesUnbounded(utf16Len) {
+		return ctFramesetterCreate(str)
+	}
+	ts := ctTypesetterCreateWithOptions(str, unboundedTypesetterOptions)
+	if ts == 0 {
+		return ctFramesetterCreate(str)
+	}
+	fs := ctFramesetterCreateWithTypesetter(ts)
+	cfRelease(ts)
+	if fs == 0 {
+		return ctFramesetterCreate(str)
+	}
+	return fs
+}
+
 // oneLineFast lets texts on one line skip the framesetter; tests turn it
 // off to compare.
 var oneLineFast = true
@@ -1031,7 +1087,7 @@ func flushOf(st driver.TextStyle) float64 {
 // framesetter is p's, made on first use.
 func (p *prepared) framesetter() uintptr {
 	if p.fs == 0 {
-		p.fs = ctFramesetterCreate(p.str)
+		p.fs = createFramesetter(p.str, p.utf16Len)
 	}
 	return p.fs
 }
@@ -1227,7 +1283,7 @@ func (p *prepared) Layout(size driver.Size) driver.TextLayout {
 }
 
 func (p *prepared) layout(size driver.Size) *Layout {
-	l := &Layout{height: float64(size.Height), text: p.text, toUTF8: p.toUTF8, pads: p.pads, shadow: p.shadow, strut: p.strut, hasHidden: p.hasHidden}
+	l := &Layout{utf16Len: p.utf16Len, height: float64(size.Height), text: p.text, toUTF8: p.toUTF8, pads: p.pads, shadow: p.shadow, strut: p.strut, hasHidden: p.hasHidden}
 	if p.emptyHeight > 0 {
 		return l
 	}
@@ -1346,11 +1402,12 @@ type Layout struct {
 	// str, box and made make frame when first asked (laid), on whichever
 	// goroutine asks, with a framesetter of its own: prepared's stays on
 	// the engine goroutine.
-	str    uintptr
-	box    CGSize
-	made   sync.Once
-	height float64
-	strut  strutSpec
+	str      uintptr
+	box      CGSize
+	utf16Len int
+	made     sync.Once
+	height   float64
+	strut    strutSpec
 	// frameOrigins, frameMetrics and strutted are populated for frame by prepareFrame (either eagerly in layout or lazily inside made.Do).
 	frameOrigins []CGPoint
 	frameMetrics []lineMetrics
@@ -1389,7 +1446,7 @@ type Layout struct {
 func (l *Layout) laid() uintptr {
 	if l.str != 0 {
 		l.made.Do(func() {
-			fs := ctFramesetterCreate(l.str)
+			fs := createFramesetter(l.str, l.utf16Len)
 			defer Release(fs)
 			path := rectPath(l.box)
 			defer cgPathRelease(path)
