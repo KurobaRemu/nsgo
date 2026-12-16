@@ -929,7 +929,9 @@ func (p *mdParser) parseList(lines []string, i int, first listMarker) (mdBlock, 
 			sawBlankBetweenItems = false
 		}
 		var itemLines []string
-		itemLines = append(itemLines, lines[i][m.after:])
+		firstLine := lines[i][m.after:]
+		itemLines = append(itemLines, firstLine)
+		itemEmpty := isBlankLine(firstLine)
 		i++
 		itemHadBlank := false
 		for i < len(lines) {
@@ -943,7 +945,7 @@ func (p *mdParser) parseList(lines []string, i int, first listMarker) (mdBlock, 
 					break
 				}
 				c, _ := leadingColumns(lines[j])
-				if c >= m.indent {
+				if !itemEmpty && c >= m.indent {
 					itemHadBlank = true
 					for ; i < j; i++ {
 						itemLines = append(itemLines, "")
@@ -961,6 +963,7 @@ func (p *mdParser) parseList(lines []string, i int, first listMarker) (mdBlock, 
 			c, _ := leadingColumns(lines[i])
 			if c >= m.indent {
 				itemLines = append(itemLines, stripColumns(lines[i], m.indent))
+				itemEmpty = false
 				i++
 				continue
 			}

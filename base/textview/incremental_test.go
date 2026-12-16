@@ -119,6 +119,23 @@ func TestMarkdownStreamDifferentialAllConstructs(t *testing.T) {
 	}
 }
 
+func TestMarkdownStreamEmptyListItemBoundary(t *testing.T) {
+	cases := []struct {
+		name string
+		doc  string
+	}{
+		{name: "unordered_dash", doc: "-\n\n  foo"},
+		{name: "ordered", doc: "1.\n\n   bar"},
+		{name: "loose_empty_first_item", doc: "-\n\n- b"},
+		{name: "indented_sibling_after_empty", doc: "-\n\n  - b"},
+	}
+	for _, tc := range cases {
+		for _, streaming := range []bool{false, true} {
+			checkStreamSteps(t, tc.name, tc.doc, Options{Streaming: streaming}, nil, []int{1})
+		}
+	}
+}
+
 func TestMarkdownStreamDefinitionsAndFootnotes(t *testing.T) {
 	cases := []struct {
 		name string

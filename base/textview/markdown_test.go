@@ -49,6 +49,128 @@ func TestParseBlocks(t *testing.T) {
 	}
 }
 
+func TestParseEmptyListItemBoundary(t *testing.T) {
+	paragraph := func(text string) Block {
+		return Paragraph{Content: []Inline{Text{text}}}
+	}
+	cases := []struct {
+		name string
+		src  string
+		want []Block
+	}{
+		{
+			name: "unordered dash",
+			src:  "-\n\n  foo",
+			want: []Block{List{Items: []ListItem{{}}}, paragraph("foo")},
+		},
+		{
+			name: "unordered star",
+			src:  "*\n\n  foo",
+			want: []Block{List{Items: []ListItem{{}}}, paragraph("foo")},
+		},
+		{
+			name: "unordered plus",
+			src:  "+\n\n  foo",
+			want: []Block{List{Items: []ListItem{{}}}, paragraph("foo")},
+		},
+		{
+			name: "ordered",
+			src:  "1.\n\n   bar",
+			want: []Block{List{Ordered: true, Start: 1, Items: []ListItem{{}}}, paragraph("bar")},
+		},
+		{
+			name: "empty first item in loose list",
+			src:  "-\n\n- b",
+			want: []Block{List{Loose: true, Items: []ListItem{
+				{},
+				{Children: []Block{paragraph("b")}},
+			}}},
+		},
+		{
+			name: "indented sibling after empty item",
+			src:  "-\n\n  - b",
+			want: []Block{List{Loose: true, Items: []ListItem{
+				{},
+				{Children: []Block{paragraph("b")}},
+			}}},
+		},
+		{
+			name: "whitespace-only blank line after empty item",
+			src:  "-\n  \n  foo",
+			want: []Block{List{Items: []ListItem{{}}}, paragraph("foo")},
+		},
+		{
+			name: "indented code block after empty item",
+			src:  "-\n\n    code",
+			want: []Block{List{Items: []ListItem{{}}}, CodeBlock{Code: "code"}},
+		},
+		{
+			name: "dash after item content is setext heading",
+			src:  "- a\n  -\n\n    foo",
+			want: []Block{List{Loose: true, Items: []ListItem{
+				{Children: []Block{
+					Heading{Level: 2, Content: []Inline{Text{"a"}}, Anchor: "a"},
+					paragraph("foo"),
+				}},
+			}}},
+		},
+		{
+			name: "nested empty item before indented paragraph",
+			src:  "- a\n\n  -\n\n    foo",
+			want: []Block{List{Loose: true, Items: []ListItem{
+				{Children: []Block{
+					paragraph("a"),
+					List{Items: []ListItem{{}}},
+					paragraph("foo"),
+				}},
+			}}},
+		},
+		{
+			name: "empty item inside blockquote",
+			src:  "> -\n>\n>   foo",
+			want: []Block{Blockquote{Children: []Block{
+				List{Items: []ListItem{{}}},
+				paragraph("foo"),
+			}}},
+		},
+		{
+			name: "non-breaking space is not blank",
+			src:  "- \u00a0\n\n  foo",
+			want: []Block{List{Loose: true, Items: []ListItem{
+				{Children: []Block{Paragraph{Content: []Inline{}}, paragraph("foo")}},
+			}}},
+		},
+		{
+			name: "ideographic space is not blank",
+			src:  "- \u3000\n\n  foo",
+			want: []Block{List{Loose: true, Items: []ListItem{
+				{Children: []Block{Paragraph{Content: []Inline{}}, paragraph("foo")}},
+			}}},
+		},
+		{
+			name: "indented content without blank",
+			src:  "-\n  foo",
+			want: []Block{List{Items: []ListItem{
+				{Children: []Block{paragraph("foo")}},
+			}}},
+		},
+		{
+			name: "indented paragraphs after content",
+			src:  "-\n  foo\n\n  bar",
+			want: []Block{List{Loose: true, Items: []ListItem{
+				{Children: []Block{paragraph("foo"), paragraph("bar")}},
+			}}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Parse(tc.src).Blocks; !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("Parse(%q):\n got: %#v\nwant: %#v", tc.src, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestParseAlertsAndFootnotes(t *testing.T) {
 	doc := Parse("> [!WARNING]\n> Mind the *gap*.\n\nA claim[^src] and another[^2].\n\n[^src]: The source.\n[^2]: Second.")
 	alert := Blockquote{Alert: AlertWarning, Children: []Block{
