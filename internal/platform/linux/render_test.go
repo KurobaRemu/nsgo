@@ -661,6 +661,108 @@ func TestTextLayoutsHitTestTheirCharacters(t *testing.T) {
 	}
 }
 
+func TestPangoCaretLinesUnicodeLineBreaks(t *testing.T) {
+	if err := openLibs(); err != nil {
+		t.Skip(err)
+	}
+	w := &window{}
+	defer w.releaseTextContexts()
+
+	type lineWant struct {
+		start, end int
+		clusters   [][2]int
+	}
+	cases := []struct {
+		name  string
+		text  string
+		lines []lineWant
+	}{
+		{"LF", "ab\ncd", []lineWant{
+			{0, 3, [][2]int{{0, 1}, {1, 2}}},
+			{3, 5, [][2]int{{3, 4}, {4, 5}}},
+		}},
+		{"CRLF", "ab\r\ncd", []lineWant{
+			{0, 4, [][2]int{{0, 1}, {1, 2}}},
+			{4, 6, [][2]int{{4, 5}, {5, 6}}},
+		}},
+		{"CR", "ab\rcd", []lineWant{
+			{0, 3, [][2]int{{0, 1}, {1, 2}}},
+			{3, 5, [][2]int{{3, 4}, {4, 5}}},
+		}},
+		{"U+2028", "ab\u2028cd", []lineWant{
+			{0, 3, [][2]int{{0, 1}, {1, 2}}},
+			{3, 5, [][2]int{{3, 4}, {4, 5}}},
+		}},
+		{"U+2029", "ab\u2029cd", []lineWant{
+			{0, 3, [][2]int{{0, 1}, {1, 2}}},
+			{3, 5, [][2]int{{3, 4}, {4, 5}}},
+		}},
+		{"NEL inline", "ab\u0085cd", []lineWant{
+			{0, 5, [][2]int{{0, 1}, {1, 2}, {2, 3}, {3, 4}, {4, 5}}},
+		}},
+		{"NEL trailing", "ab\u0085", []lineWant{
+			{0, 3, [][2]int{{0, 1}, {1, 2}, {2, 3}}},
+		}},
+		{"trailing LF", "ab\n", []lineWant{
+			{0, 3, [][2]int{{0, 1}, {1, 2}}},
+			{3, 3, nil},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := layoutText(t, w, &driver.AttributedText{Text: tc.text, Style: textStyle}, driver.Auto)
+			got := l.carets.Lines()
+			if len(got) != len(tc.lines) {
+				t.Fatalf("%q: %d lines, want %d: %+v", tc.text, len(got), len(tc.lines), got)
+			}
+			for i, want := range tc.lines {
+				line := got[i]
+				if line.Start != want.start || line.End != want.end {
+					t.Errorf("%q line %d: [%d,%d), want [%d,%d)", tc.text, i, line.Start, line.End, want.start, want.end)
+				}
+				if len(line.Clusters) != len(want.clusters) {
+					t.Errorf("%q line %d: %d clusters, want %d: %+v", tc.text, i, len(line.Clusters), len(want.clusters), line.Clusters)
+					continue
+				}
+				for j, cw := range want.clusters {
+					c := line.Clusters[j]
+					if c.Start != cw[0] || c.End != cw[1] {
+						t.Errorf("%q line %d cluster %d: [%d,%d), want [%d,%d)", tc.text, i, j, c.Start, c.End, cw[0], cw[1])
+					}
+				}
+			}
+			caretY := func(c driver.Caret) driver.Points {
+				box, ok := l.CaretRect(c)
+				if !ok {
+					t.Fatalf("%q: CaretRect(%+v) found no line", tc.text, c)
+				}
+				return box.Origin.Y
+			}
+
+			// Content ends before the break on line 0.
+			if y := caretY(driver.Caret{Offset: 2}); y != got[0].Box.Origin.Y {
+				t.Errorf("%q caret before break y = %v, want line 0 at %v", tc.text, y, got[0].Box.Origin.Y)
+			}
+			past := driver.Point{X: got[0].Box.Origin.X + got[0].Box.Size.Width + 20, Y: got[0].Box.Origin.Y + 2}
+			wantHit := driver.Caret{Offset: tc.lines[0].end, Affinity: driver.Upstream}
+			if len(tc.lines) > 1 {
+				wantHit = driver.Caret{Offset: tc.lines[0].clusters[len(tc.lines[0].clusters)-1][1]}
+				// A paragraph break belongs to line 0 without becoming a
+				// caret stop; U+2028 does not either.
+				if y := caretY(driver.Caret{Offset: tc.lines[0].end, Affinity: driver.Upstream}); y != got[0].Box.Origin.Y {
+					t.Errorf("%q upstream caret at line 1 start y = %v, want line 0 at %v", tc.text, y, got[0].Box.Origin.Y)
+				}
+				if y := caretY(driver.Caret{Offset: tc.lines[0].end, Affinity: driver.Downstream}); y != got[1].Box.Origin.Y {
+					t.Errorf("%q downstream caret at line 1 start y = %v, want line 1 at %v", tc.text, y, got[1].Box.Origin.Y)
+				}
+			}
+			if c := l.HitTest(past); c != wantHit {
+				t.Errorf("%q: HitTest past line 0 = %+v, want %+v", tc.text, c, wantHit)
+			}
+		})
+	}
+}
+
 // TestTextInkDrawsPastItsBox renders text views through GTK's snapshot
 // pipeline into a Cairo image surface and checks that decoration lines
 // (including thick/offset/wavy ones), text shadows and tinted text draw

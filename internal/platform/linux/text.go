@@ -1109,38 +1109,54 @@ func (l *textLayout) caretLinesLocked(w *window) driver.CaretLayout {
 		}
 	}
 	unit := func(b int) int { return units[min(max(b, 0), len(text))] }
-	var out driver.CaretLayout
-	iter := pangoLayoutGetIter(pl)
-	defer pangoLayoutIterFree(iter)
-	var line, lineTo uintptr
+
+	// Read every Pango line, empty ones included, with the byte end its
+	// clusters reach before its break is trimmed.
+	lineCount := int(pangoLayoutGetLineCount(pl))
+	out := make(driver.CaretLayout, 0, lineCount)
+	lineTo := make([]int, 0, lineCount)
+	lineAt := make(map[uintptr]int, lineCount)
+	lines := pangoLayoutGetIter(pl)
+	defer pangoLayoutIterFree(lines)
 	for {
-		if at := pangoLayoutIterGetLine(iter); at != line {
-			line = at
-			from := int(*(*int32)(unsafe.Add(cPointer(at), 8)))
-			to := from + int(*(*int32)(unsafe.Add(cPointer(at), 12)))
-			lineTo = uintptr(to)
-			var ink, logical pangoRectangle
-			pangoLayoutIterGetLineExtents(iter, &ink, &logical)
-			out = append(out, driver.CaretLine{Start: unit(from), End: unit(to), RTL: l.style.RTL,
-				Box: driver.Bounds{Origin: driver.Point{X: fromPango(logical.X), Y: fromPango(logical.Y)},
-					Size: driver.Size{Width: fromPango(logical.Width), Height: fromPango(logical.Height)}}})
-		}
-		if pangoLayoutIterGetRun(iter) != 0 && text != "" {
-			idx := pangoLayoutIterGetIndex(iter)
-			var ink, logical pangoRectangle
-			pangoLayoutIterGetClusterExt(iter, &ink, &logical)
-			var pos pangoRectangle
-			pangoLayoutIndexToPos(pl, idx, &pos)
-			cl := &out[len(out)-1]
-			cl.Clusters = append(cl.Clusters, driver.CaretCluster{Start: int(idx), End: int(lineTo),
-				Left: fromPango(logical.X), Right: fromPango(logical.X + logical.Width), RTL: pos.Width < 0})
-		}
-		if pangoLayoutIterNextCluster(iter) == 0 {
+		at := pangoLayoutIterGetLine(lines)
+		from := int(*(*int32)(unsafe.Add(cPointer(at), 8)))
+		to := from + int(*(*int32)(unsafe.Add(cPointer(at), 12)))
+		var ink, logical pangoRectangle
+		pangoLayoutIterGetLineExtents(lines, &ink, &logical)
+		lineAt[at] = len(out)
+		out = append(out, driver.CaretLine{Start: unit(from), End: unit(to), RTL: l.style.RTL,
+			Box: driver.Bounds{Origin: driver.Point{X: fromPango(logical.X), Y: fromPango(logical.Y)},
+				Size: driver.Size{Width: fromPango(logical.Width), Height: fromPango(logical.Height)}}})
+		lineTo = append(lineTo, to)
+		if pangoLayoutIterNextLine(lines) == 0 {
 			break
 		}
 	}
-	// The clusters came in visual order: each reaches to the next in
-	// logical order, the last to the line's break.
+
+	// The clusters come in visual order: each reaches to the next in
+	// logical order, the last to its line's end.
+	if text != "" {
+		clusters := pangoLayoutGetIter(pl)
+		defer pangoLayoutIterFree(clusters)
+		for {
+			if pangoLayoutIterGetRun(clusters) != 0 {
+				at := pangoLayoutIterGetLine(clusters)
+				idx := pangoLayoutIterGetIndex(clusters)
+				var ink, logical pangoRectangle
+				pangoLayoutIterGetClusterExt(clusters, &ink, &logical)
+				var pos pangoRectangle
+				pangoLayoutIndexToPos(pl, idx, &pos)
+				k := lineAt[at]
+				cl := &out[k]
+				cl.Clusters = append(cl.Clusters, driver.CaretCluster{Start: int(idx), End: lineTo[k],
+					Left: fromPango(logical.X), Right: fromPango(logical.X + logical.Width), RTL: pos.Width < 0})
+			}
+			if pangoLayoutIterNextCluster(clusters) == 0 {
+				break
+			}
+		}
+	}
 	for k := range out {
 		cl := &out[k]
 		cs := cl.Clusters
@@ -1149,10 +1165,7 @@ func (l *textLayout) caretLinesLocked(w *window) driver.CaretLayout {
 			if j+1 < len(cs) {
 				cs[j].End = cs[j+1].Start
 			}
-			end := min(cs[j].End, len(text))
-			for end > cs[j].Start && (text[end-1] == '\n' || text[end-1] == '\r') {
-				end--
-			}
+			end := pangoContentEnd(text, cs[j].Start, min(cs[j].End, len(text)))
 			cs[j].Start, cs[j].End = unit(cs[j].Start), unit(end)
 		}
 		// The break itself takes no caret.
@@ -1161,6 +1174,10 @@ func (l *textLayout) caretLinesLocked(w *window) driver.CaretLayout {
 		}
 		cl.Clusters = cs
 	}
+	// Pango puts paragraph delimiters between its lines; close each line at
+	// the next line's start so End includes the break, while a soft wrap or
+	// U+2028 already ends there.
+	closePangoCaretLines(out)
 	return out
 }
 
