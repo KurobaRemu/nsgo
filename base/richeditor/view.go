@@ -1180,6 +1180,9 @@ func (v *rv) spans(b *block) []core.Span {
 		}
 		out[i] = core.Span{Content: p.text, Style: st, Class: class}
 	}
+	if last := out[len(out)-1]; last.Attachment == nil && strings.HasSuffix(last.Content, "\n") {
+		out = append(out, core.Span{Content: "\u200b"})
+	}
 	return out
 }
 
